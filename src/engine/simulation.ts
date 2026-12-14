@@ -1,6 +1,7 @@
 import {
   arbitrateMinds,
   clamp,
+  DEFAULT_TUNING,
   distance,
   formatActionLabel,
   normalize,
@@ -16,6 +17,7 @@ import type {
   NodeType,
   SimulationConfig,
   SimulationState,
+  TuningParams,
   Vec2,
   WorldNode,
 } from "./types";
@@ -23,7 +25,7 @@ import type {
 export const DEFAULT_SIMULATION_CONFIG: SimulationConfig = {
   worldWidth: 880,
   worldHeight: 560,
-  maxLogEntries: 60,
+  maxLogEntries: 15,
   maxTrailLength: 90,
 };
 
@@ -66,11 +68,12 @@ export class AutonomousSimulation {
   private lastWithdrawalLogged = false;
   private lastWithdrawalLogTime = -20;
   private lastPulseTime = -10;
+  private lastBoredomPulseTime = -10;
   private trailSampleAccum = 0;
 
   constructor(config: Partial<SimulationConfig> = {}) {
     this.config = { ...DEFAULT_SIMULATION_CONFIG, ...config };
-    this.state = this.createInitialState();
+    this.state = this.createInitialState({ ...DEFAULT_TUNING });
     this.seedDefaultScenario();
   }
 
@@ -79,7 +82,7 @@ export class AutonomousSimulation {
     return `${prefix}-${this.idCounter}`;
   }
 
-  private createInitialState(): SimulationState {
+  private createInitialState(tuning: TuningParams): SimulationState {
     const center: Vec2 = {
       x: this.config.worldWidth * 0.5,
       y: this.config.worldHeight * 0.5,
@@ -91,6 +94,7 @@ export class AutonomousSimulation {
       dopamine: 46,
       tolerance: 12,
       willpower: 70,
+      boredom: 18,
     };
 
     const wanderTarget = this.pickWanderTarget(center);
@@ -103,7 +107,8 @@ export class AutonomousSimulation {
       this.config.worldHeight,
       5,
       "rational",
-      "wander"
+      "wander",
+      tuning
     );
 
     const entity: EntityState = {
@@ -115,6 +120,7 @@ export class AutonomousSimulation {
       arbitration,
       wanderTarget,
       timeSinceLastReward: 5,
+      comfortDwellTime: 0,
       rewardHitsCount: 0,
       overrideCount: 0,
       rationalCount: 0,
@@ -126,6 +132,7 @@ export class AutonomousSimulation {
       tick: 0,
       worldWidth: this.config.worldWidth,
       worldHeight: this.config.worldHeight,
+      tuning: { ...tuning },
       entity,
       nodes: [],
       decisionLog: [],
@@ -155,7 +162,8 @@ export class AutonomousSimulation {
       this.state.worldHeight,
       e.timeSinceLastReward,
       "rational",
-      "wander"
+      "wander",
+      this.state.tuning
     );
 
     this.lastLoggedMind = e.arbitration.activeMind;
@@ -172,7 +180,32 @@ export class AutonomousSimulation {
     );
   }
 
+  public setTuning(partial: Partial<TuningParams>): void {
+    this.state.tuning = {
+      impulsivity: clamp(
+        partial.impulsivity ?? this.state.tuning.impulsivity,
+        0.3,
+        2.0
+      ),
+      comfortBias: clamp(
+        partial.comfortBias ?? this.state.tuning.comfortBias,
+        0.2,
+        2.0
+      ),
+      boredomSensitivity: clamp(
+        partial.boredomSensitivity ?? this.state.tuning.boredomSensitivity,
+        0.2,
+        2.0
+      ),
+    };
+  }
+
+  public resetTuning(): void {
+    this.state.tuning = { ...DEFAULT_TUNING };
+  }
+
   public reset(): void {
+    const preservedTuning = { ...this.state.tuning };
     this.idCounter = 1;
     this.nodeCounters = { recharge: 0, reward: 0, stress: 0 };
     this.lastLoggedMind = "rational";
@@ -183,9 +216,10 @@ export class AutonomousSimulation {
     this.lastWithdrawalLogged = false;
     this.lastWithdrawalLogTime = -20;
     this.lastPulseTime = -10;
+    this.lastBoredomPulseTime = -10;
     this.trailSampleAccum = 0;
 
-    this.state = this.createInitialState();
+    this.state = this.createInitialState(preservedTuning);
     this.seedDefaultScenario();
   }
 
@@ -295,6 +329,7 @@ export class AutonomousSimulation {
       tick: this.state.tick,
       worldWidth: this.state.worldWidth,
       worldHeight: this.state.worldHeight,
+      tuning: { ...this.state.tuning },
       entity: {
         ...e,
         position: { ...e.position },
@@ -347,6 +382,7 @@ export class AutonomousSimulation {
     // 3. Run dual-mind arbitration
     const prevActiveMind = entity.arbitration.activeMind;
     const prevRationalAction = entity.arbitration.rational.action;
+    const tuning = this.state.tuning;
 
     const arbitration = arbitrateMinds(
       entity.position,
@@ -357,7 +393,8 @@ export class AutonomousSimulation {
       this.state.worldHeight,
       entity.timeSinceLastReward,
       prevActiveMind,
-      prevRationalAction
+      prevRationalAction,
+      tuning
     );
     entity.arbitration = arbitration;
 
@@ -368,6 +405,70 @@ export class AutonomousSimulation {
     entity.timeSinceLastReward += dt;
     const speed = Math.hypot(entity.velocity.x, entity.velocity.y);
     const speedRatio = clamp(speed / 120, 0, 1.5);
+
+    // Check whether the entity is dwelling in a comfort zone (Recharge Node) or idling passively
+    let inComfortZone = false;
+    for (const node of this.state.nodes) {
+      if (
+        node.type === "recharge" &&
+        distance(entity.position, node.position) <= node.radius + entity.radius + 14
+      ) {
+        inComfortZone = true;
+        break;
+      }
+    }
+
+    const isResting = arbitration.chosen.action === "rest" || inComfortZone;
+    const isSeekingComfort = arbitration.chosen.action === "seek_recharge";
+    const isPassiveIdle =
+      arbitration.chosen.action === "wander" || speed < 24;
+
+    if (isResting) {
+      entity.comfortDwellTime += dt;
+      const dwellAccel = Math.min(entity.comfortDwellTime * 0.5, 6.0);
+      const restedBoost = drives.energy > 60 ? (drives.energy - 60) * 0.2 : 0;
+      const boredomGain =
+        (5.5 + dwellAccel + restedBoost) * tuning.boredomSensitivity;
+      drives.boredom = clamp(drives.boredom + boredomGain * dt, 0, 100);
+
+      if (
+        drives.boredom >= 68 &&
+        drives.energy >= 65 &&
+        this.state.time - this.lastBoredomPulseTime > 3.5
+      ) {
+        this.lastBoredomPulseTime = this.state.time;
+        this.addPulse(
+          "boredom",
+          entity.position.x,
+          entity.position.y - 20,
+          "Restless +Boredom"
+        );
+      }
+    } else if (isPassiveIdle || isSeekingComfort) {
+      entity.comfortDwellTime += dt * (isSeekingComfort ? 0.5 : 0.75);
+      const slowBonus = speed < 24 ? 2.4 : 0;
+      const dwellAccel = Math.min(entity.comfortDwellTime * 0.3, 3.5);
+      const baseRise = isSeekingComfort && drives.energy < 35 ? 1.4 : 3.6;
+      const boredomGain =
+        (baseRise + slowBonus + dwellAccel) * tuning.boredomSensitivity;
+      drives.boredom = clamp(drives.boredom + boredomGain * dt, 0, 100);
+    } else {
+      entity.comfortDwellTime = Math.max(0, entity.comfortDwellTime - dt * 2.5);
+      const stimulationRelief =
+        arbitration.chosen.action === "avoid_stress" ? 6.0 : 1.8;
+      drives.boredom = clamp(drives.boredom - stimulationRelief * dt, 0, 100);
+    }
+
+    // High boredom gradually drains willpower, pushing the entity toward stimulation
+    if (drives.boredom > 45) {
+      const boredomWillpowerDrain =
+        ((drives.boredom - 45) / 55) * 4.4 * tuning.boredomSensitivity;
+      drives.willpower = clamp(
+        drives.willpower - boredomWillpowerDrain * dt,
+        0,
+        100
+      );
+    }
 
     // Energy expenditure: moving costs energy; chasing impulses burns extra adrenaline
     const baseEnergyDrain =
@@ -445,7 +546,7 @@ export class AutonomousSimulation {
     } else if (arbitration.isOverride) {
       // Surrendering to impulse erodes executive reserve slightly
       drives.willpower = clamp(drives.willpower - 1.4 * dt, 0, 100);
-    } else if (drives.energy > 55 && drives.stress < 40) {
+    } else if (drives.energy > 55 && drives.stress < 40 && drives.boredom < 55) {
       drives.willpower = clamp(drives.willpower + 2.2 * dt, 0, 100);
     }
 
@@ -561,10 +662,15 @@ export class AutonomousSimulation {
 
       if (node.type === "recharge") {
         if (d <= node.radius + entity.radius + 4) {
-          // Restorative effects: energy, calm, willpower, and accelerated tolerance reset
+          // Restorative effects: energy, calm, willpower (blunted by boredom), and accelerated tolerance reset
           drives.energy = clamp(drives.energy + 16.5 * dt, 0, 100);
           drives.stress = clamp(drives.stress - 11.5 * dt, 0, 100);
-          drives.willpower = clamp(drives.willpower + 11.0 * dt, 0, 100);
+          const boredomRecoveryFactor = clamp(1 - (drives.boredom - 35) / 55, 0.15, 1);
+          drives.willpower = clamp(
+            drives.willpower + 11.0 * boredomRecoveryFactor * dt,
+            0,
+            100
+          );
           drives.tolerance = clamp(drives.tolerance - 4.8 * dt, 0, 100);
           // Mild healthy baseline dopamine stabilization (never causes tolerance)
           if (drives.dopamine < 44) {
@@ -592,6 +698,8 @@ export class AutonomousSimulation {
           // Temporary numbing of stress, also diminishing with tolerance
           const stressRelief = 16 * (0.35 + 0.65 * efficiency);
           drives.stress = clamp(drives.stress - stressRelief, 0, 100);
+          // Strong stimulation sharply relieves boredom
+          drives.boredom = clamp(drives.boredom - 44, 0, 100);
 
           // Tolerance rises steeply with each hit; energy and willpower pay a cost
           const toleranceGain = 14.5 + (1 - efficiency) * 4;
@@ -600,6 +708,7 @@ export class AutonomousSimulation {
           drives.willpower = clamp(drives.willpower - 7.0, 0, 100);
 
           entity.timeSinceLastReward = 0;
+          entity.comfortDwellTime = 0;
           entity.rewardHitsCount += 1;
 
           node.cooldown = 2.0;
@@ -631,6 +740,7 @@ export class AutonomousSimulation {
           drives.stress = clamp(drives.stress + stressDelta, 0, 100);
           drives.willpower = clamp(drives.willpower - willpowerDrain, 0, 100);
           drives.energy = clamp(drives.energy - 2.5 * proximity * dt, 0, 100);
+          drives.boredom = clamp(drives.boredom - 12 * proximity * dt, 0, 100);
 
           if (proximity > 0.45 && this.state.time - this.lastPulseTime > 2.0) {
             this.lastPulseTime = this.state.time;
@@ -769,18 +879,35 @@ export class AutonomousSimulation {
     const margin = 70;
     const w = this.config.worldWidth;
     const h = this.config.worldHeight;
+    const rechargeNodes = this.state?.nodes
+      ? this.state.nodes.filter((n) => n.type === "recharge")
+      : [];
 
-    // Deterministic-feeling pseudo-random spread around the arena
-    for (let attempt = 0; attempt < 6; attempt++) {
+    // Spread around the arena, avoiding camping right back on top of Recharge Nodes
+    let bestCandidate: Vec2 = { x: w * 0.5, y: h * 0.5 };
+    let bestScore = -Infinity;
+
+    for (let attempt = 0; attempt < 8; attempt++) {
       const candidate: Vec2 = {
         x: margin + Math.random() * Math.max(10, w - margin * 2),
         y: margin + Math.random() * Math.max(10, h - margin * 2),
       };
-      if (distance(from, candidate) > 120) {
+      const distFromSelf = distance(from, candidate);
+      let minRechargeDist = 260;
+      for (const r of rechargeNodes) {
+        minRechargeDist = Math.min(minRechargeDist, distance(candidate, r.position));
+      }
+
+      const score = Math.min(distFromSelf, 260) + minRechargeDist * 0.8;
+      if (score > bestScore) {
+        bestScore = score;
+        bestCandidate = candidate;
+      }
+      if (distFromSelf > 150 && minRechargeDist > 130) {
         return candidate;
       }
     }
 
-    return { x: w * 0.5, y: h * 0.5 };
+    return bestCandidate;
   }
 }

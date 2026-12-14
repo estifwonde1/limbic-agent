@@ -32,6 +32,17 @@ export interface Drives {
   tolerance: number;
   /** Executive control reserve [0..100] */
   willpower: number;
+  /** Stimulation deficit & restlessness from idling or comfort zones [0..100] */
+  boredom: number;
+}
+
+export interface TuningParams {
+  /** Scales emotional impulse urge & craving sensitivity [0.3..2.0] */
+  impulsivity: number;
+  /** Scales rational comfort/rest priority [0.2..2.0] */
+  comfortBias: number;
+  /** Scales boredom buildup rate, willpower drain, and restlessness [0.2..2.0] */
+  boredomSensitivity: number;
 }
 
 export type MindAction =
@@ -71,6 +82,12 @@ export interface ArbitrationResult {
   withdrawalRate: number;
   /** Dopamine return multiplier [0..1] after tolerance diminishing returns */
   dopamineEfficiency: number;
+  /** True when close proximity to a Reward Node sharply multiplies impulse craving */
+  cueTemptationActive: boolean;
+  /** Proximity temptation multiplier applied to Emotional Impulse score [1..2.5] */
+  cueMultiplier: number;
+  /** Current steep-curve Comfort/Rest utility [0..100] */
+  restUtility: number;
 }
 
 export type DecisionLogKind = "rational" | "override" | "event";
@@ -97,7 +114,7 @@ export interface TrailPoint {
 
 export interface FeedbackPulse {
   id: string;
-  kind: NodeType | "withdrawal" | "override";
+  kind: NodeType | "withdrawal" | "override" | "boredom";
   x: number;
   y: number;
   text: string;
@@ -114,6 +131,7 @@ export interface EntityState {
   arbitration: ArbitrationResult;
   wanderTarget: Vec2;
   timeSinceLastReward: number;
+  comfortDwellTime: number;
   rewardHitsCount: number;
   overrideCount: number;
   rationalCount: number;
@@ -132,6 +150,7 @@ export interface SimulationState {
   tick: number;
   worldWidth: number;
   worldHeight: number;
+  tuning: TuningParams;
   entity: EntityState;
   nodes: WorldNode[];
   decisionLog: DecisionLogEntry[];

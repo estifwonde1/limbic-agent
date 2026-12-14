@@ -8,10 +8,41 @@ import type { NodeType, SimulationState, Vec2, WorldNode } from "@/engine/types"
 interface EntityCanvasProps {
   simRef: React.MutableRefObject<AutonomousSimulation>;
   selectedTool: NodeType;
+  onSelectTool: (tool: NodeType) => void;
   isPaused: boolean;
   onSpawnNode: (type: NodeType, position: Vec2) => void;
   onRemoveNode: (position: Vec2) => void;
 }
+
+const SPAWN_TOOLS: {
+  type: NodeType;
+  label: string;
+  hint: string;
+  dotClass: string;
+  activeClass: string;
+}[] = [
+  {
+    type: "recharge",
+    label: "Recharge",
+    hint: "+Energy, -Stress, -Tolerance",
+    dotClass: "bg-emerald-400",
+    activeClass: "border-emerald-500/60 bg-emerald-500/15 text-emerald-200",
+  },
+  {
+    type: "reward",
+    label: "Reward",
+    hint: "+Dopamine spike, +Tolerance, Cue lure",
+    dotClass: "bg-fuchsia-400",
+    activeClass: "border-fuchsia-500/60 bg-fuchsia-500/15 text-fuchsia-200",
+  },
+  {
+    type: "stress",
+    label: "Stress",
+    hint: "+Stress aura, -Willpower",
+    dotClass: "bg-rose-400",
+    activeClass: "border-rose-500/60 bg-rose-500/15 text-rose-200",
+  },
+];
 
 const NODE_COLORS: Record<
   NodeType,
@@ -54,7 +85,8 @@ function drawGrid(
 function drawNode(
   ctx: CanvasRenderingContext2D,
   node: WorldNode,
-  time: number
+  time: number,
+  isCueHighlighted: boolean
 ): void {
   const palette = NODE_COLORS[node.type];
   const { x, y } = node.position;
@@ -62,7 +94,14 @@ function drawNode(
 
   // Influence aura
   if (node.type === "stress") {
-    const grad = ctx.createRadialGradient(x, y, node.radius * 0.4, x, y, node.influenceRadius);
+    const grad = ctx.createRadialGradient(
+      x,
+      y,
+      node.radius * 0.4,
+      x,
+      y,
+      node.influenceRadius
+    );
     grad.addColorStop(0, "rgba(251, 113, 133, 0.16)");
     grad.addColorStop(0.65, "rgba(251, 113, 133, 0.05)");
     grad.addColorStop(1, "rgba(251, 113, 133, 0)");
@@ -80,14 +119,30 @@ function drawNode(
     ctx.stroke();
     ctx.restore();
   } else if (node.type === "reward") {
-    const cueRadius = node.influenceRadius * (0.72 + pulse * 0.08);
+    const cueRadius = node.influenceRadius * (0.76 + pulse * 0.08);
     const grad = ctx.createRadialGradient(x, y, node.radius * 0.5, x, y, cueRadius);
-    grad.addColorStop(0, "rgba(232, 121, 249, 0.14)");
+    grad.addColorStop(
+      0,
+      isCueHighlighted ? "rgba(232, 121, 249, 0.24)" : "rgba(232, 121, 249, 0.14)"
+    );
     grad.addColorStop(1, "rgba(232, 121, 249, 0)");
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.arc(x, y, cueRadius, 0, Math.PI * 2);
     ctx.fill();
+
+    // Subtle cue-temptation proximity ring when actively triggering craving
+    if (isCueHighlighted) {
+      const temptationRange = Math.max(node.influenceRadius * 1.45, 175);
+      ctx.save();
+      ctx.strokeStyle = `rgba(232, 121, 249, ${0.22 + pulse * 0.22})`;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 6]);
+      ctx.beginPath();
+      ctx.arc(x, y, temptationRange, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
   } else {
     const auraRadius = node.influenceRadius * (0.85 + pulse * 0.06);
     const grad = ctx.createRadialGradient(x, y, node.radius * 0.4, x, y, auraRadius);
@@ -113,7 +168,7 @@ function drawNode(
 
   // Outer border ring
   ctx.strokeStyle = palette.ring;
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = isCueHighlighted ? 2 : 1.5;
   ctx.beginPath();
   ctx.arc(x, y, node.radius, 0, Math.PI * 2);
   ctx.stroke();
@@ -142,7 +197,6 @@ function drawNode(
   ctx.lineCap = "round";
 
   if (node.type === "recharge") {
-    // Plus / calm restorative cross
     ctx.beginPath();
     ctx.moveTo(x - 6, y);
     ctx.lineTo(x + 6, y);
@@ -150,7 +204,6 @@ function drawNode(
     ctx.lineTo(x, y + 6);
     ctx.stroke();
   } else if (node.type === "reward") {
-    // Diamond / dopamine spark
     const s = 6.5 * (0.7 + 0.3 * node.intensity);
     ctx.beginPath();
     ctx.moveTo(x, y - s);
@@ -160,7 +213,6 @@ function drawNode(
     ctx.closePath();
     ctx.fill();
   } else {
-    // Warning triangle / stress spike
     const s = 6.5;
     ctx.beginPath();
     ctx.moveTo(x, y - s);
@@ -197,7 +249,6 @@ function drawIntentionLine(
   ctx.lineTo(to.x, to.y);
   ctx.stroke();
 
-  // Small target ring
   ctx.setLineDash([]);
   ctx.beginPath();
   ctx.arc(to.x, to.y, 4, 0, Math.PI * 2);
@@ -212,6 +263,14 @@ function renderSimulation(
   selectedTool: NodeType
 ): void {
   const { worldWidth, worldHeight, entity, nodes, pulses, time } = state;
+  const {
+    rational,
+    impulse,
+    chosen,
+    isOverride,
+    withdrawalActive,
+    cueTemptationActive,
+  } = entity.arbitration;
 
   // Background fill
   ctx.fillStyle = "#09090b";
@@ -221,7 +280,11 @@ function renderSimulation(
 
   // Draw nodes
   for (const node of nodes) {
-    drawNode(ctx, node, time);
+    const isCueHighlighted =
+      cueTemptationActive &&
+      node.type === "reward" &&
+      impulse.targetNodeId === node.id;
+    drawNode(ctx, node, time, isCueHighlighted);
   }
 
   // Draw motion trail colored by which mind was in control
@@ -245,9 +308,7 @@ function renderSimulation(
     ctx.restore();
   }
 
-  // Draw dual intention vectors:
-  // 1) Rational Mind's recommended target (always shown as subtle dashed emerald)
-  const { rational, chosen, isOverride, withdrawalActive } = entity.arbitration;
+  // Draw dual intention vectors
   if (rational.targetPosition) {
     drawIntentionLine(
       ctx,
@@ -259,7 +320,6 @@ function renderSimulation(
     );
   }
 
-  // 2) Active Impulse Override target (solid pulsing fuchsia line)
   if (isOverride && chosen.targetPosition) {
     const pulseAlpha = 0.62 + 0.28 * Math.sin(time * 7);
     drawIntentionLine(
@@ -287,10 +347,25 @@ function renderSimulation(
     ctx.beginPath();
     ctx.arc(x, y, entity.radius + 11 + jitter, 0, Math.PI * 2);
     ctx.stroke();
+  } else if (entity.drives.boredom >= 65) {
+    // Subtle violet restlessness ring when highly bored
+    const drift = Math.sin(time * 8) * 1.2;
+    ctx.strokeStyle = "rgba(167, 139, 250, 0.45)";
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.arc(x, y, entity.radius + 9 + drift, 0, Math.PI * 2);
+    ctx.stroke();
   }
 
   // Soft outer aura
-  const aura = ctx.createRadialGradient(x, y, entity.radius * 0.4, x, y, entity.radius + 18);
+  const aura = ctx.createRadialGradient(
+    x,
+    y,
+    entity.radius * 0.4,
+    x,
+    y,
+    entity.radius + 18
+  );
   aura.addColorStop(0, haloColor);
   aura.addColorStop(1, "rgba(0,0,0,0)");
   ctx.fillStyle = aura;
@@ -335,7 +410,7 @@ function renderSimulation(
   const pillW = textWidth + 14;
   const pillH = 19;
   const pillX = Math.max(8, Math.min(worldWidth - pillW - 8, x - pillW / 2));
-  const pillY = Math.max(8, y - entity.radius - 28);
+  const pillY = Math.max(48, y - entity.radius - 28);
 
   ctx.fillStyle = "rgba(9, 9, 11, 0.86)";
   ctx.strokeStyle = isOverride
@@ -362,6 +437,7 @@ function renderSimulation(
       color = `rgba(232, 121, 249, ${alpha})`;
     else if (p.kind === "stress" || p.kind === "withdrawal")
       color = `rgba(251, 113, 133, ${alpha})`;
+    else if (p.kind === "boredom") color = `rgba(167, 139, 250, ${alpha})`;
 
     ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = color;
@@ -391,6 +467,7 @@ function renderSimulation(
 export function EntityCanvas({
   simRef,
   selectedTool,
+  onSelectTool,
   isPaused,
   onSpawnNode,
   onRemoveNode,
@@ -412,8 +489,8 @@ export function EntityCanvas({
 
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
-      const width = Math.max(320, Math.floor(rect.width));
-      const height = Math.max(360, Math.floor(rect.height));
+      const width = Math.max(300, Math.floor(rect.width));
+      const height = Math.max(240, Math.floor(rect.height));
       setDimensions({ width, height });
       simRef.current.resizeWorld(width, height);
     };
@@ -486,7 +563,7 @@ export function EntityCanvas({
   return (
     <div
       ref={containerRef}
-      className="relative h-[520px] w-full overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-950 lg:h-[620px]"
+      className="relative h-full min-h-[240px] w-full flex-1 overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-950"
     >
       <canvas
         ref={canvasRef}
@@ -502,15 +579,41 @@ export function EntityCanvas({
         }}
       />
 
+      {/* Compact Floating Spawn Toolbar */}
+      <div className="absolute left-3 top-3 z-10 flex items-center gap-1 rounded-lg border border-zinc-800/90 bg-zinc-950/85 p-1 shadow-lg backdrop-blur-md">
+        <span className="hidden px-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-500 sm:inline">
+          Spawn
+        </span>
+        {SPAWN_TOOLS.map((tool) => {
+          const active = selectedTool === tool.type;
+          return (
+            <button
+              key={tool.type}
+              type="button"
+              title={`${tool.label}: ${tool.hint}`}
+              onClick={() => onSelectTool(tool.type)}
+              className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                active
+                  ? tool.activeClass
+                  : "border-transparent bg-transparent text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+              }`}
+            >
+              <span className={`h-2 w-2 rounded-full ${tool.dotClass}`} />
+              <span>{tool.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
       {/* Minimal Legend Overlay */}
-      <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap items-center gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/85 px-3 py-1.5 text-[11px] text-zinc-400 backdrop-blur-sm">
+      <div className="pointer-events-none absolute bottom-3 left-3 z-10 flex flex-wrap items-center gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/85 px-2.5 py-1 text-[10px] text-zinc-400 backdrop-blur-sm">
         <span className="flex items-center gap-1.5">
-          <span className="h-2 w-2 rounded-full bg-emerald-400" />
-          Rational Path
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          Rational
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="h-2 w-2 rounded-full bg-fuchsia-400" />
-          Impulse Override
+          <span className="h-1.5 w-1.5 rounded-full bg-fuchsia-400" />
+          Impulse
         </span>
         <span className="hidden text-zinc-500 sm:inline">
           Click to spawn · Right-click to remove
@@ -518,7 +621,7 @@ export function EntityCanvas({
       </div>
 
       {isPaused && (
-        <div className="pointer-events-none absolute right-3 top-3 rounded-md border border-zinc-700/80 bg-zinc-900/90 px-2.5 py-1 font-mono text-[11px] tracking-wider text-zinc-300">
+        <div className="pointer-events-none absolute right-3 top-3 z-10 rounded-md border border-zinc-700/80 bg-zinc-900/90 px-2 py-0.5 font-mono text-[10px] tracking-wider text-zinc-300">
           PAUSED
         </div>
       )}
