@@ -3,7 +3,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import { formatActionLabel } from "@/engine/brain";
 import type { AutonomousSimulation } from "@/engine/simulation";
-import type { NodeType, SimulationState, Vec2, WorldNode } from "@/engine/types";
+import type {
+  NodeMemoryEntry,
+  NodeType,
+  SimulationState,
+  Vec2,
+  WorldNode,
+} from "@/engine/types";
 
 interface EntityCanvasProps {
   simRef: React.MutableRefObject<AutonomousSimulation>;
@@ -36,11 +42,11 @@ const SPAWN_TOOLS: {
     activeClass: "border-fuchsia-500/60 bg-fuchsia-500/15 text-fuchsia-200",
   },
   {
-    type: "stress",
-    label: "Stress",
-    hint: "+Stress aura, -Willpower",
-    dotClass: "bg-rose-400",
-    activeClass: "border-rose-500/60 bg-rose-500/15 text-rose-200",
+    type: "chaotic",
+    label: "Familiar / Chaotic",
+    hint: "Masked trigger: alluring aura, delayed stress spike & energy drain",
+    dotClass: "bg-amber-400",
+    activeClass: "border-amber-500/60 bg-amber-500/15 text-amber-200",
   },
 ];
 
@@ -60,11 +66,11 @@ const NODE_COLORS: Record<
     ring: "rgba(232, 121, 249, 0.48)",
     label: "Reward",
   },
-  stress: {
-    core: "#fb7185",
-    glow: "rgba(251, 113, 133, 0.2)",
-    ring: "rgba(251, 113, 133, 0.45)",
-    label: "Stress",
+  chaotic: {
+    core: "#fbbf24",
+    glow: "rgba(251, 191, 36, 0.22)",
+    ring: "rgba(251, 191, 36, 0.52)",
+    label: "Familiar",
   },
 };
 
@@ -86,44 +92,94 @@ function drawNode(
   ctx: CanvasRenderingContext2D,
   node: WorldNode,
   time: number,
-  isCueHighlighted: boolean
+  isCueHighlighted: boolean,
+  isAllureHighlighted: boolean,
+  memory: NodeMemoryEntry | undefined
 ): void {
   const palette = NODE_COLORS[node.type];
   const { x, y } = node.position;
-  const pulse = 0.5 + 0.5 * Math.sin(time * (node.type === "stress" ? 3.8 : 2.1));
+  const pulse = 0.5 + 0.5 * Math.sin(time * (node.type === "chaotic" ? 2.6 : 2.1));
+  const isFlaggedTrap = Boolean(memory?.flaggedAsTrap);
 
-  // Influence aura
-  if (node.type === "stress") {
+  // Influence / allure aura
+  if (node.type === "chaotic") {
+    // Warm deceptive allure glow (always emitted — represents perceivedComfort & curiosityPull)
+    const allureRadius = node.influenceRadius * (0.92 + pulse * 0.08);
     const grad = ctx.createRadialGradient(
       x,
       y,
-      node.radius * 0.4,
+      node.radius * 0.35,
       x,
       y,
-      node.influenceRadius
+      allureRadius
     );
-    grad.addColorStop(0, "rgba(251, 113, 133, 0.16)");
-    grad.addColorStop(0.65, "rgba(251, 113, 133, 0.05)");
-    grad.addColorStop(1, "rgba(251, 113, 133, 0)");
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(x, y, node.influenceRadius, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.save();
-    ctx.strokeStyle = `rgba(251, 113, 133, ${0.18 + pulse * 0.16})`;
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 6]);
-    ctx.beginPath();
-    ctx.arc(x, y, node.influenceRadius, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
-  } else if (node.type === "reward") {
-    const cueRadius = node.influenceRadius * (0.76 + pulse * 0.08);
-    const grad = ctx.createRadialGradient(x, y, node.radius * 0.5, x, y, cueRadius);
     grad.addColorStop(
       0,
-      isCueHighlighted ? "rgba(232, 121, 249, 0.24)" : "rgba(232, 121, 249, 0.14)"
+      isAllureHighlighted
+        ? "rgba(251, 191, 36, 0.25)"
+        : "rgba(251, 191, 36, 0.16)"
+    );
+    grad.addColorStop(
+      0.55,
+      isFlaggedTrap
+        ? "rgba(251, 113, 133, 0.08)"
+        : "rgba(245, 158, 11, 0.07)"
+    );
+    grad.addColorStop(1, "rgba(251, 191, 36, 0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(x, y, allureRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Soft allure wave ring when pulling the Impulse Mind
+    if (isAllureHighlighted) {
+      const wavePhase = (time * 0.75) % 1;
+      const waveR = node.radius + wavePhase * (node.influenceRadius - node.radius);
+      ctx.save();
+      ctx.strokeStyle = `rgba(251, 191, 36, ${(1 - wavePhase) * 0.38})`;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.arc(x, y, waveR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Rational Mind's learned trap boundary (only appears after 2+ painful contacts!)
+    if (isFlaggedTrap) {
+      ctx.save();
+      ctx.strokeStyle = `rgba(251, 113, 133, ${0.32 + pulse * 0.22})`;
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([5, 5]);
+      ctx.beginPath();
+      ctx.arc(x, y, node.influenceRadius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      // Subtle inviting dotted allure aura when still masked
+      ctx.save();
+      ctx.strokeStyle = `rgba(251, 191, 36, ${0.14 + pulse * 0.12})`;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 6]);
+      ctx.beginPath();
+      ctx.arc(x, y, node.influenceRadius * 0.88, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  } else if (node.type === "reward") {
+    const cueRadius = node.influenceRadius * (0.76 + pulse * 0.08);
+    const grad = ctx.createRadialGradient(
+      x,
+      y,
+      node.radius * 0.5,
+      x,
+      y,
+      cueRadius
+    );
+    grad.addColorStop(
+      0,
+      isCueHighlighted
+        ? "rgba(232, 121, 249, 0.24)"
+        : "rgba(232, 121, 249, 0.14)"
     );
     grad.addColorStop(1, "rgba(232, 121, 249, 0)");
     ctx.fillStyle = grad;
@@ -131,7 +187,6 @@ function drawNode(
     ctx.arc(x, y, cueRadius, 0, Math.PI * 2);
     ctx.fill();
 
-    // Subtle cue-temptation proximity ring when actively triggering craving
     if (isCueHighlighted) {
       const temptationRange = Math.max(node.influenceRadius * 1.45, 175);
       ctx.save();
@@ -145,7 +200,14 @@ function drawNode(
     }
   } else {
     const auraRadius = node.influenceRadius * (0.85 + pulse * 0.06);
-    const grad = ctx.createRadialGradient(x, y, node.radius * 0.4, x, y, auraRadius);
+    const grad = ctx.createRadialGradient(
+      x,
+      y,
+      node.radius * 0.4,
+      x,
+      y,
+      auraRadius
+    );
     grad.addColorStop(0, "rgba(52, 211, 153, 0.13)");
     grad.addColorStop(1, "rgba(52, 211, 153, 0)");
     ctx.fillStyle = grad;
@@ -166,23 +228,26 @@ function drawNode(
   ctx.arc(x, y, node.radius, 0, Math.PI * 2);
   ctx.fill();
 
-  // Outer border ring
-  ctx.strokeStyle = palette.ring;
-  ctx.lineWidth = isCueHighlighted ? 2 : 1.5;
+  // Outer border ring (known trap adds a crisp rose rim over the warm core)
+  ctx.strokeStyle = isFlaggedTrap
+    ? "rgba(251, 113, 133, 0.78)"
+    : palette.ring;
+  ctx.lineWidth = isCueHighlighted || isAllureHighlighted || isFlaggedTrap ? 2 : 1.5;
   ctx.beginPath();
   ctx.arc(x, y, node.radius, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Reward cooldown / charge arc
-  if (node.type === "reward" && node.cooldown > 0) {
-    const progress = 1 - Math.min(1, node.cooldown / 2.0);
+  // Cooldown / recharge arc for reward and chaotic nodes
+  if ((node.type === "reward" || node.type === "chaotic") && node.cooldown > 0) {
+    const maxCd = node.type === "reward" ? 2.0 : 3.5;
+    const progress = 1 - Math.min(1, node.cooldown / maxCd);
     ctx.strokeStyle = palette.core;
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 2.2;
     ctx.beginPath();
     ctx.arc(
       x,
       y,
-      node.radius - 3,
+      node.radius - 3.5,
       -Math.PI / 2,
       -Math.PI / 2 + progress * Math.PI * 2
     );
@@ -213,21 +278,64 @@ function drawNode(
     ctx.closePath();
     ctx.fill();
   } else {
-    const s = 6.5;
+    // Hypnotic concentric lure rings + subtle orbit dot (alluring, not an obvious danger sign)
+    const angle = time * 1.8;
     ctx.beginPath();
-    ctx.moveTo(x, y - s);
-    ctx.lineTo(x + s, y + s * 0.8);
-    ctx.lineTo(x - s, y + s * 0.8);
-    ctx.closePath();
+    ctx.arc(x, y, 7.2, 0, Math.PI * 2);
     ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(x, y, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = isFlaggedTrap ? "#fb7185" : "#fde68a";
+    ctx.beginPath();
+    ctx.arc(
+      x + Math.cos(angle) * 7.2,
+      y + Math.sin(angle) * 7.2,
+      2,
+      0,
+      Math.PI * 2
+    );
+    ctx.fill();
   }
   ctx.restore();
 
   // Minimal label below node
-  ctx.fillStyle = "rgba(228, 228, 231, 0.72)";
+  ctx.fillStyle = "rgba(228, 228, 231, 0.78)";
   ctx.font = "500 10px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.textAlign = "center";
   ctx.fillText(node.label, x, y + node.radius + 14);
+
+  // Hindsight status tag below Familiar / Chaotic nodes
+  if (node.type === "chaotic" && memory) {
+    if (memory.flaggedAsTrap) {
+      const tag = `KNOWN TRAP (${memory.painfulContacts})`;
+      ctx.font = "600 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const tw = ctx.measureText(tag).width;
+      const pw = tw + 10;
+      const ph = 14;
+      const px = x - pw / 2;
+      const py = y + node.radius + 18;
+
+      ctx.fillStyle = "rgba(24, 9, 14, 0.88)";
+      ctx.strokeStyle = "rgba(251, 113, 133, 0.65)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(px, py, pw, ph, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#fda4af";
+      ctx.textBaseline = "middle";
+      ctx.fillText(tag, x, py + ph / 2 + 0.5);
+      ctx.textBaseline = "alphabetic";
+    } else if (memory.painfulContacts === 1) {
+      ctx.fillStyle = "rgba(251, 191, 36, 0.72)";
+      ctx.font = "500 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText("1/2 painful hits", x, y + node.radius + 25);
+    }
+  }
 }
 
 function drawIntentionLine(
@@ -270,6 +378,8 @@ function renderSimulation(
     isOverride,
     withdrawalActive,
     cueTemptationActive,
+    allurePullActive,
+    patternTensionActive,
   } = entity.arbitration;
 
   // Background fill
@@ -278,13 +388,24 @@ function renderSimulation(
 
   drawGrid(ctx, worldWidth, worldHeight);
 
-  // Draw nodes
+  // Draw nodes with memory awareness
   for (const node of nodes) {
     const isCueHighlighted =
       cueTemptationActive &&
       node.type === "reward" &&
       impulse.targetNodeId === node.id;
-    drawNode(ctx, node, time, isCueHighlighted);
+    const isAllureHighlighted =
+      allurePullActive &&
+      node.type === "chaotic" &&
+      impulse.targetNodeId === node.id;
+    drawNode(
+      ctx,
+      node,
+      time,
+      isCueHighlighted,
+      isAllureHighlighted,
+      entity.nodeMemory[node.id]
+    );
   }
 
   // Draw motion trail colored by which mind was in control
@@ -308,36 +429,79 @@ function renderSimulation(
     ctx.restore();
   }
 
-  // Draw dual intention vectors
+  // Draw Rational intention vector
   if (rational.targetPosition) {
     drawIntentionLine(
       ctx,
       entity.position,
       rational.targetPosition,
-      isOverride ? "rgba(52, 211, 153, 0.36)" : "rgba(52, 211, 153, 0.55)",
+      isOverride ? "rgba(52, 211, 153, 0.42)" : "rgba(52, 211, 153, 0.58)",
       true,
-      isOverride ? 1.25 : 1.5
+      isOverride ? 1.3 : 1.6
     );
   }
 
+  // Draw Impulse vector during override OR during Rational-vs-Imprint tension
+  const chasingChaotic =
+    chosen.action === "seek_chaotic" || chosen.action === "engage_chaotic";
+
   if (isOverride && chosen.targetPosition) {
-    const pulseAlpha = 0.62 + 0.28 * Math.sin(time * 7);
+    const pulseAlpha = 0.65 + 0.28 * Math.sin(time * 7);
+    const overrideStroke = chasingChaotic
+      ? `rgba(251, 191, 36, ${pulseAlpha})`
+      : `rgba(232, 121, 249, ${pulseAlpha})`;
     drawIntentionLine(
       ctx,
       entity.position,
       chosen.targetPosition,
-      `rgba(232, 121, 249, ${pulseAlpha})`,
+      overrideStroke,
       false,
-      2
+      2.1
+    );
+  } else if (patternTensionActive && impulse.targetPosition) {
+    // Show visible tug-of-war line toward the known trap even while Rational holds control
+    const tugAlpha = 0.34 + 0.2 * Math.sin(time * 6);
+    drawIntentionLine(
+      ctx,
+      entity.position,
+      impulse.targetPosition,
+      `rgba(251, 191, 36, ${tugAlpha})`,
+      true,
+      1.35
     );
   }
 
   // Draw Entity
   const { x, y } = entity.position;
-  const activeColor = isOverride ? "#e879f9" : "#34d399";
+  const activeColor = isOverride
+    ? chasingChaotic
+      ? "#fbbf24"
+      : "#e879f9"
+    : "#34d399";
   const haloColor = isOverride
-    ? "rgba(232, 121, 249, 0.25)"
+    ? chasingChaotic
+      ? "rgba(251, 191, 36, 0.25)"
+      : "rgba(232, 121, 249, 0.25)"
     : "rgba(52, 211, 153, 0.22)";
+
+  // Delayed stress-spike countdown ring (hidden fallout ticking down)
+  if (entity.delayedEffects.length > 0) {
+    const nextEffect = entity.delayedEffects[0];
+    const progress = 1 - Math.max(0, nextEffect.remainingTime / nextEffect.totalDelay);
+    ctx.save();
+    ctx.strokeStyle = "rgba(251, 113, 133, 0.85)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(
+      x,
+      y,
+      entity.radius + 7,
+      -Math.PI / 2,
+      -Math.PI / 2 + progress * Math.PI * 2
+    );
+    ctx.stroke();
+    ctx.restore();
+  }
 
   // Withdrawal agitation ring
   if (withdrawalActive) {
@@ -348,7 +512,6 @@ function renderSimulation(
     ctx.arc(x, y, entity.radius + 11 + jitter, 0, Math.PI * 2);
     ctx.stroke();
   } else if (entity.drives.boredom >= 65) {
-    // Subtle violet restlessness ring when highly bored
     const drift = Math.sin(time * 8) * 1.2;
     ctx.strokeStyle = "rgba(167, 139, 250, 0.45)";
     ctx.lineWidth = 1.1;
@@ -393,7 +556,7 @@ function renderSimulation(
   ctx.arc(x, y, entity.radius, -Math.PI / 2, -Math.PI / 2 + energyAngle);
   ctx.stroke();
 
-  // Heading indicator chevron
+  // Heading indicator dot
   const hx = x + Math.cos(entity.heading) * (entity.radius * 0.62);
   const hy = y + Math.sin(entity.heading) * (entity.radius * 0.62);
   ctx.fillStyle = activeColor;
@@ -402,9 +565,14 @@ function renderSimulation(
   ctx.fill();
 
   // Floating status pill above entity
-  const tagText = `${isOverride ? "OVERRIDE" : "RATIONAL"} · ${formatActionLabel(
-    chosen.action
-  ).toUpperCase()}`;
+  const prefix = isOverride
+    ? patternTensionActive
+      ? "IMPRINT OVERRIDE"
+      : "OVERRIDE"
+    : patternTensionActive
+      ? "RESISTING TRAP"
+      : "RATIONAL";
+  const tagText = `${prefix} · ${formatActionLabel(chosen.action).toUpperCase()}`;
   ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
   const textWidth = ctx.measureText(tagText).width;
   const pillW = textWidth + 14;
@@ -412,10 +580,14 @@ function renderSimulation(
   const pillX = Math.max(8, Math.min(worldWidth - pillW - 8, x - pillW / 2));
   const pillY = Math.max(48, y - entity.radius - 28);
 
-  ctx.fillStyle = "rgba(9, 9, 11, 0.86)";
+  ctx.fillStyle = "rgba(9, 9, 11, 0.88)";
   ctx.strokeStyle = isOverride
-    ? "rgba(232, 121, 249, 0.55)"
-    : "rgba(52, 211, 153, 0.45)";
+    ? chasingChaotic
+      ? "rgba(251, 191, 36, 0.6)"
+      : "rgba(232, 121, 249, 0.55)"
+    : patternTensionActive
+      ? "rgba(251, 191, 36, 0.45)"
+      : "rgba(52, 211, 153, 0.45)";
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.roundRect(pillX, pillY, pillW, pillH, 5);
@@ -435,8 +607,10 @@ function renderSimulation(
     if (p.kind === "recharge") color = `rgba(52, 211, 153, ${alpha})`;
     else if (p.kind === "reward" || p.kind === "override")
       color = `rgba(232, 121, 249, ${alpha})`;
-    else if (p.kind === "stress" || p.kind === "withdrawal")
+    else if (p.kind === "chaotic") color = `rgba(251, 191, 36, ${alpha})`;
+    else if (p.kind === "delayed_spike" || p.kind === "withdrawal")
       color = `rgba(251, 113, 133, ${alpha})`;
+    else if (p.kind === "pattern") color = `rgba(56, 189, 248, ${alpha})`;
     else if (p.kind === "boredom") color = `rgba(167, 139, 250, ${alpha})`;
 
     ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -482,7 +656,6 @@ export function EntityCanvas({
     selectedToolRef.current = selectedTool;
   }, [selectedTool]);
 
-  // Keep canvas & world dimensions synchronized with container
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -501,7 +674,6 @@ export function EntityCanvas({
     return () => observer.disconnect();
   }, [simRef]);
 
-  // Continuous 60fps canvas render loop
   useEffect(() => {
     let rafId = 0;
 
@@ -614,6 +786,10 @@ export function EntityCanvas({
         <span className="flex items-center gap-1.5">
           <span className="h-1.5 w-1.5 rounded-full bg-fuchsia-400" />
           Impulse
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+          Allure / Familiar
         </span>
         <span className="hidden text-zinc-500 sm:inline">
           Click to spawn · Right-click to remove

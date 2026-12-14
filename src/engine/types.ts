@@ -3,7 +3,13 @@ export interface Vec2 {
   y: number;
 }
 
-export type NodeType = "recharge" | "reward" | "stress";
+export type NodeType = "recharge" | "reward" | "chaotic";
+
+export type ImprintProfile =
+  | "chaos-bonded"
+  | "approval-seeker"
+  | "avoidant"
+  | "secure";
 
 export interface WorldNode {
   id: string;
@@ -11,14 +17,43 @@ export interface WorldNode {
   position: Vec2;
   /** Direct interaction radius (px) */
   radius: number;
-  /** Ambient influence / cue / aura radius (px) */
+  /** Ambient influence / cue / allure aura radius (px) */
   influenceRadius: number;
   /** Visual and functional charge [0..1] */
   intensity: number;
-  /** Cooldown timer (seconds) between discrete reward hits */
+  /** Cooldown timer (seconds) between discrete node interactions */
   cooldown: number;
+  /** Deceptive/familiar comfort allure emitted by the node [0..1] */
+  perceivedComfort: number;
+  /** Novelty/intrigue pull emitted by the node [0..1] */
+  curiosityPull: number;
   createdAt: number;
   label: string;
+}
+
+export interface NodeMemoryEntry {
+  nodeId: string;
+  nodeType: NodeType;
+  label: string;
+  interactions: number;
+  painfulContacts: number;
+  totalStressCost: number;
+  totalEnergyCost: number;
+  flaggedAsTrap: boolean;
+  flaggedAt: number | null;
+  lastContactAt: number;
+}
+
+export interface DelayedTriggerEffect {
+  id: string;
+  sourceNodeId: string;
+  sourceNodeLabel: string;
+  sourceNodeType: NodeType;
+  remainingTime: number;
+  totalDelay: number;
+  stressSpike: number;
+  energyDrain: number;
+  willpowerDrain: number;
 }
 
 export interface Drives {
@@ -50,7 +85,9 @@ export type MindAction =
   | "rest"
   | "seek_reward"
   | "consume_reward"
-  | "avoid_stress"
+  | "seek_chaotic"
+  | "engage_chaotic"
+  | "avoid_trap"
   | "wander";
 
 export interface MindDecision {
@@ -70,9 +107,11 @@ export interface ArbitrationResult {
   activeMind: ActiveMind;
   chosen: MindDecision;
   isOverride: boolean;
+  /** Active early imprint profile shaping emotional impulse perception */
+  imprint: ImprintProfile;
   /** Positive when impulse urge exceeds effective willpower threshold */
   overrideMargin: number;
-  /** Willpower adjusted by energy fatigue and stress load [0..100] */
+  /** Willpower adjusted by energy fatigue, stress load, and imprint stability [0..100] */
   effectiveWillpower: number;
   /** Computed dopamine craving intensity [0..100] */
   cravingLevel: number;
@@ -86,11 +125,19 @@ export interface ArbitrationResult {
   cueTemptationActive: boolean;
   /** Proximity temptation multiplier applied to Emotional Impulse score [1..2.5] */
   cueMultiplier: number;
+  /** True when Impulse is drawn by a Familiar / Chaotic node's allure aura */
+  allurePullActive: boolean;
+  /** Normalized allure attraction strength [0..1] */
+  allureStrength: number;
+  /** True when Impulse is pulled toward a node Rational has flagged as a known trap */
+  patternTensionActive: boolean;
+  /** Label of the flagged trap node creating Rational-vs-Imprint tension */
+  tensionNodeLabel: string | null;
   /** Current steep-curve Comfort/Rest utility [0..100] */
   restUtility: number;
 }
 
-export type DecisionLogKind = "rational" | "override" | "event";
+export type DecisionLogKind = "rational" | "override" | "event" | "pattern";
 
 export interface DecisionLogEntry {
   id: string;
@@ -98,9 +145,13 @@ export interface DecisionLogEntry {
   kind: DecisionLogKind;
   rationalAction: MindAction;
   rationalReason: string;
+  impulseAction: MindAction;
+  impulseReason: string;
   actualAction: MindAction;
   actualReason: string;
   override: boolean;
+  patternTension: boolean;
+  imprint: ImprintProfile;
   summary: string;
   drivesSnapshot: Drives;
 }
@@ -114,7 +165,13 @@ export interface TrailPoint {
 
 export interface FeedbackPulse {
   id: string;
-  kind: NodeType | "withdrawal" | "override" | "boredom";
+  kind:
+    | NodeType
+    | "withdrawal"
+    | "override"
+    | "boredom"
+    | "delayed_spike"
+    | "pattern";
   x: number;
   y: number;
   text: string;
@@ -127,12 +184,16 @@ export interface EntityState {
   velocity: Vec2;
   heading: number;
   radius: number;
+  imprint: ImprintProfile;
   drives: Drives;
   arbitration: ArbitrationResult;
+  nodeMemory: Record<string, NodeMemoryEntry>;
+  delayedEffects: DelayedTriggerEffect[];
   wanderTarget: Vec2;
   timeSinceLastReward: number;
   comfortDwellTime: number;
   rewardHitsCount: number;
+  chaoticContactsCount: number;
   overrideCount: number;
   rationalCount: number;
   trail: TrailPoint[];

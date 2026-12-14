@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AutonomousSimulation } from "@/engine/simulation";
 import type {
+  ImprintProfile,
   NodeType,
   SimulationState,
   TuningParams,
@@ -22,7 +23,7 @@ export function Sandbox() {
   const [snapshot, setSnapshot] = useState<SimulationState>(() =>
     simRef.current!.getSnapshot()
   );
-  const [selectedTool, setSelectedTool] = useState<NodeType>("reward");
+  const [selectedTool, setSelectedTool] = useState<NodeType>("chaotic");
   const [isPaused, setIsPaused] = useState(false);
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(1);
 
@@ -102,6 +103,14 @@ export function Sandbox() {
     syncSnapshotNow();
   }, [syncSnapshotNow]);
 
+  const handleImprintChange = useCallback(
+    (imprint: ImprintProfile) => {
+      simRef.current?.setImprint(imprint);
+      syncSnapshotNow();
+    },
+    [syncSnapshotNow]
+  );
+
   const handleTuningChange = useCallback(
     (partial: Partial<TuningParams>) => {
       simRef.current?.setTuning(partial);
@@ -124,7 +133,7 @@ export function Sandbox() {
             Autonomous Mind Sandbox
           </h1>
           <span className="hidden truncate text-[11px] text-zinc-500 md:inline">
-            Rational vs. Emotional Impulse · Boredom &amp; Cue Temptation
+            Early Imprints · Masked Triggers · Hindsight Pattern Learning
           </span>
         </div>
 
@@ -190,6 +199,7 @@ export function Sandbox() {
         <div className="flex min-h-0 flex-col overflow-hidden lg:col-span-4">
           <MindInspector
             state={snapshot}
+            onImprintChange={handleImprintChange}
             onTuningChange={handleTuningChange}
             onResetTuning={handleResetTuning}
           />

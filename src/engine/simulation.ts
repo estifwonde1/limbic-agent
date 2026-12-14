@@ -1,9 +1,11 @@
 import {
   arbitrateMinds,
   clamp,
+  DEFAULT_IMPRINT,
   DEFAULT_TUNING,
   distance,
   formatActionLabel,
+  IMPRINT_PROFILES,
   normalize,
 } from "./brain";
 import type {
@@ -13,7 +15,9 @@ import type {
   Drives,
   EntityState,
   FeedbackPulse,
+  ImprintProfile,
   MindAction,
+  NodeMemoryEntry,
   NodeType,
   SimulationConfig,
   SimulationState,
@@ -25,28 +29,40 @@ import type {
 export const DEFAULT_SIMULATION_CONFIG: SimulationConfig = {
   worldWidth: 880,
   worldHeight: 560,
-  maxLogEntries: 15,
+  maxLogEntries: 20,
   maxTrailLength: 90,
 };
 
 const NODE_DEFAULTS: Record<
   NodeType,
-  { radius: number; influenceRadius: number; prefix: string }
+  {
+    radius: number;
+    influenceRadius: number;
+    prefix: string;
+    perceivedComfort: number;
+    curiosityPull: number;
+  }
 > = {
   recharge: {
     radius: 26,
     influenceRadius: 72,
     prefix: "Recharge",
+    perceivedComfort: 0.5,
+    curiosityPull: 0.1,
   },
   reward: {
     radius: 24,
     influenceRadius: 120,
     prefix: "Reward",
+    perceivedComfort: 0.35,
+    curiosityPull: 0.85,
   },
-  stress: {
-    radius: 22,
-    influenceRadius: 118,
-    prefix: "Stress",
+  chaotic: {
+    radius: 24,
+    influenceRadius: 126,
+    prefix: "Familiar",
+    perceivedComfort: 0.86,
+    curiosityPull: 0.78,
   },
 };
 
@@ -57,13 +73,14 @@ export class AutonomousSimulation {
   private nodeCounters: Record<NodeType, number> = {
     recharge: 0,
     reward: 0,
-    stress: 0,
+    chaotic: 0,
   };
 
   private lastLoggedMind: ActiveMind = "rational";
   private lastLoggedActualAction: MindAction = "wander";
   private lastLoggedRationalAction: MindAction = "wander";
   private lastLoggedTargetId: string | null = null;
+  private lastLoggedPatternTension = false;
   private lastLogTime = -10;
   private lastWithdrawalLogged = false;
   private lastWithdrawalLogTime = -20;
@@ -73,7 +90,10 @@ export class AutonomousSimulation {
 
   constructor(config: Partial<SimulationConfig> = {}) {
     this.config = { ...DEFAULT_SIMULATION_CONFIG, ...config };
-    this.state = this.createInitialState({ ...DEFAULT_TUNING });
+    this.state = this.createInitialState(
+      { ...DEFAULT_TUNING },
+      DEFAULT_IMPRINT
+    );
     this.seedDefaultScenario();
   }
 
@@ -82,7 +102,10 @@ export class AutonomousSimulation {
     return `${prefix}-${this.idCounter}`;
   }
 
-  private createInitialState(tuning: TuningParams): SimulationState {
+  private createInitialState(
+    tuning: TuningParams,
+    imprint: ImprintProfile
+  ): SimulationState {
     const center: Vec2 = {
       x: this.config.worldWidth * 0.5,
       y: this.config.worldHeight * 0.5,
@@ -90,11 +113,11 @@ export class AutonomousSimulation {
 
     const drives: Drives = {
       energy: 68,
-      stress: 26,
-      dopamine: 46,
+      stress: 32,
+      dopamine: 45,
       tolerance: 12,
-      willpower: 70,
-      boredom: 18,
+      willpower: 66,
+      boredom: 22,
     };
 
     const wanderTarget = this.pickWanderTarget(center);
@@ -102,6 +125,8 @@ export class AutonomousSimulation {
       center,
       drives,
       [],
+      {},
+      imprint,
       wanderTarget,
       this.config.worldWidth,
       this.config.worldHeight,
@@ -116,12 +141,16 @@ export class AutonomousSimulation {
       velocity: { x: 0, y: 0 },
       heading: 0,
       radius: 13,
+      imprint,
       drives,
       arbitration,
+      nodeMemory: {},
+      delayedEffects: [],
       wanderTarget,
       timeSinceLastReward: 5,
       comfortDwellTime: 0,
       rewardHitsCount: 0,
+      chaoticContactsCount: 0,
       overrideCount: 0,
       rationalCount: 0,
       trail: [],
@@ -141,22 +170,24 @@ export class AutonomousSimulation {
   }
 
   /**
-   * Populates a balanced starting sandbox so the dual-mind conflict is immediately observable.
+   * Populates a balanced starting sandbox so imprint conditioning, masked triggers,
+   * and hindsight pattern learning are immediately observable.
    */
   public seedDefaultScenario(): void {
     const w = this.config.worldWidth;
     const h = this.config.worldHeight;
 
     this.addNode("recharge", { x: w * 0.22, y: h * 0.52 });
-    this.addNode("reward", { x: w * 0.78, y: h * 0.34 });
-    this.addNode("stress", { x: w * 0.62, y: h * 0.72 });
+    this.addNode("reward", { x: w * 0.78, y: h * 0.32 });
+    this.addNode("chaotic", { x: w * 0.62, y: h * 0.68 });
 
-    // Re-evaluate initial arbitration against the seeded world
     const e = this.state.entity;
     e.arbitration = arbitrateMinds(
       e.position,
       e.drives,
       this.state.nodes,
+      e.nodeMemory,
+      e.imprint,
       e.wanderTarget,
       this.state.worldWidth,
       this.state.worldHeight,
@@ -170,13 +201,53 @@ export class AutonomousSimulation {
     this.lastLoggedActualAction = e.arbitration.chosen.action;
     this.lastLoggedRationalAction = e.arbitration.rational.action;
     this.lastLoggedTargetId = e.arbitration.chosen.targetNodeId;
+    this.lastLoggedPatternTension = e.arbitration.patternTensionActive;
     this.lastLogTime = 0;
 
+    const imprintLabel = IMPRINT_PROFILES[e.imprint].label;
     this.pushLog(
       e.arbitration.isOverride ? "override" : "rational",
       e.arbitration.isOverride
-        ? `Impulse overrode Rational (${formatActionLabel(e.arbitration.rational.action)} -> ${formatActionLabel(e.arbitration.chosen.action)})`
-        : `Simulation started — Rational mind chose ${formatActionLabel(e.arbitration.rational.action)}`
+        ? `${imprintLabel} impulse overrode Rational (${formatActionLabel(
+            e.arbitration.rational.action
+          )} -> ${formatActionLabel(e.arbitration.chosen.action)})`
+        : `Simulation started [${imprintLabel}] — Rational chose ${formatActionLabel(
+            e.arbitration.rational.action
+          )}`
+    );
+  }
+
+  public setImprint(imprint: ImprintProfile): void {
+    if (this.state.entity.imprint === imprint) return;
+    this.state.entity.imprint = imprint;
+    const spec = IMPRINT_PROFILES[imprint];
+
+    // Re-evaluate arbitration immediately so UI updates cleanly even while paused
+    const e = this.state.entity;
+    e.arbitration = arbitrateMinds(
+      e.position,
+      e.drives,
+      this.state.nodes,
+      e.nodeMemory,
+      e.imprint,
+      e.wanderTarget,
+      this.state.worldWidth,
+      this.state.worldHeight,
+      e.timeSinceLastReward,
+      e.arbitration.activeMind,
+      e.arbitration.rational.action,
+      this.state.tuning
+    );
+
+    this.addPulse(
+      "pattern",
+      e.position.x,
+      e.position.y - 22,
+      `Imprint: ${spec.shortLabel}`
+    );
+    this.pushLog(
+      "event",
+      `Early Imprint switched to ${spec.label} — ${spec.tagline}.`
     );
   }
 
@@ -206,12 +277,14 @@ export class AutonomousSimulation {
 
   public reset(): void {
     const preservedTuning = { ...this.state.tuning };
+    const preservedImprint = this.state.entity.imprint;
     this.idCounter = 1;
-    this.nodeCounters = { recharge: 0, reward: 0, stress: 0 };
+    this.nodeCounters = { recharge: 0, reward: 0, chaotic: 0 };
     this.lastLoggedMind = "rational";
     this.lastLoggedActualAction = "wander";
     this.lastLoggedRationalAction = "wander";
     this.lastLoggedTargetId = null;
+    this.lastLoggedPatternTension = false;
     this.lastLogTime = -10;
     this.lastWithdrawalLogged = false;
     this.lastWithdrawalLogTime = -20;
@@ -219,14 +292,16 @@ export class AutonomousSimulation {
     this.lastBoredomPulseTime = -10;
     this.trailSampleAccum = 0;
 
-    this.state = this.createInitialState(preservedTuning);
+    this.state = this.createInitialState(preservedTuning, preservedImprint);
     this.seedDefaultScenario();
   }
 
   public clearNodes(): void {
     this.state.nodes = [];
-    this.nodeCounters = { recharge: 0, reward: 0, stress: 0 };
-    this.pushLog("event", "Cleared all world nodes.");
+    this.nodeCounters = { recharge: 0, reward: 0, chaotic: 0 };
+    this.state.entity.nodeMemory = {};
+    this.state.entity.delayedEffects = [];
+    this.pushLog("event", "Cleared all world nodes and node memory.");
   }
 
   public addNode(type: NodeType, position: Vec2): WorldNode {
@@ -247,6 +322,8 @@ export class AutonomousSimulation {
       influenceRadius: spec.influenceRadius,
       intensity: 1,
       cooldown: 0,
+      perceivedComfort: spec.perceivedComfort,
+      curiosityPull: spec.curiosityPull,
       createdAt: this.state.time,
       label: `${spec.prefix} #${this.nodeCounters[type]}`,
     };
@@ -275,6 +352,7 @@ export class AutonomousSimulation {
 
     if (closestIndex === -1) return null;
     const [removed] = this.state.nodes.splice(closestIndex, 1);
+    delete this.state.entity.nodeMemory[removed.id];
     return removed;
   }
 
@@ -320,10 +398,15 @@ export class AutonomousSimulation {
   }
 
   /**
-   * Returns a shallow-cloned snapshot safe for UI rendering.
+   * Returns a cloned snapshot safe for React UI rendering.
    */
   public getSnapshot(): SimulationState {
     const e = this.state.entity;
+    const clonedMemory: Record<string, NodeMemoryEntry> = {};
+    for (const [id, entry] of Object.entries(e.nodeMemory)) {
+      clonedMemory[id] = { ...entry };
+    }
+
     return {
       time: this.state.time,
       tick: this.state.tick,
@@ -341,6 +424,8 @@ export class AutonomousSimulation {
           impulse: { ...e.arbitration.impulse },
           chosen: { ...e.arbitration.chosen },
         },
+        nodeMemory: clonedMemory,
+        delayedEffects: e.delayedEffects.map((d) => ({ ...d })),
         wanderTarget: { ...e.wanderTarget },
         trail: e.trail.map((p) => ({ ...p })),
       },
@@ -353,6 +438,27 @@ export class AutonomousSimulation {
     };
   }
 
+  private getOrCreateMemory(node: WorldNode): NodeMemoryEntry {
+    const existing = this.state.entity.nodeMemory[node.id];
+    if (existing) {
+      return existing;
+    }
+    const created: NodeMemoryEntry = {
+      nodeId: node.id,
+      nodeType: node.type,
+      label: node.label,
+      interactions: 0,
+      painfulContacts: 0,
+      totalStressCost: 0,
+      totalEnergyCost: 0,
+      flaggedAsTrap: false,
+      flaggedAt: null,
+      lastContactAt: this.state.time,
+    };
+    this.state.entity.nodeMemory[node.id] = created;
+    return created;
+  }
+
   /**
    * Advances the simulation by `dt` seconds (clamped for numerical stability).
    */
@@ -363,6 +469,7 @@ export class AutonomousSimulation {
 
     const entity = this.state.entity;
     const drives = entity.drives;
+    const imprintSpec = IMPRINT_PROFILES[entity.imprint];
 
     // 1. Update node cooldowns and recharge visuals
     for (const node of this.state.nodes) {
@@ -374,12 +481,15 @@ export class AutonomousSimulation {
       }
     }
 
-    // 2. Refresh wander target if close or periodically
+    // 2. Refresh wander target if close
     if (distance(entity.position, entity.wanderTarget) < 28) {
       entity.wanderTarget = this.pickWanderTarget(entity.position);
     }
 
-    // 3. Run dual-mind arbitration
+    // 3. Process pending delayed trigger effects (masked trigger fallout)
+    this.processDelayedEffects(dt);
+
+    // 4. Run dual-mind arbitration with Early Imprint & Node Memory
     const prevActiveMind = entity.arbitration.activeMind;
     const prevRationalAction = entity.arbitration.rational.action;
     const tuning = this.state.tuning;
@@ -388,6 +498,8 @@ export class AutonomousSimulation {
       entity.position,
       drives,
       this.state.nodes,
+      entity.nodeMemory,
+      entity.imprint,
       entity.wanderTarget,
       this.state.worldWidth,
       this.state.worldHeight,
@@ -398,20 +510,20 @@ export class AutonomousSimulation {
     );
     entity.arbitration = arbitration;
 
-    // 4. Compute steering & movement based on chosen action
+    // 5. Compute steering & movement based on chosen action
     this.updateMovement(dt);
 
-    // 5. Update baseline physiological dynamics
+    // 6. Update baseline physiological dynamics
     entity.timeSinceLastReward += dt;
     const speed = Math.hypot(entity.velocity.x, entity.velocity.y);
     const speedRatio = clamp(speed / 120, 0, 1.5);
 
-    // Check whether the entity is dwelling in a comfort zone (Recharge Node) or idling passively
     let inComfortZone = false;
     for (const node of this.state.nodes) {
       if (
         node.type === "recharge" &&
-        distance(entity.position, node.position) <= node.radius + entity.radius + 14
+        distance(entity.position, node.position) <=
+          node.radius + entity.radius + 14
       ) {
         inComfortZone = true;
         break;
@@ -428,7 +540,9 @@ export class AutonomousSimulation {
       const dwellAccel = Math.min(entity.comfortDwellTime * 0.5, 6.0);
       const restedBoost = drives.energy > 60 ? (drives.energy - 60) * 0.2 : 0;
       const boredomGain =
-        (5.5 + dwellAccel + restedBoost) * tuning.boredomSensitivity;
+        (5.5 + dwellAccel + restedBoost) *
+        tuning.boredomSensitivity *
+        imprintSpec.comfortRestlessnessScale;
       drives.boredom = clamp(drives.boredom + boredomGain * dt, 0, 100);
 
       if (
@@ -455,11 +569,10 @@ export class AutonomousSimulation {
     } else {
       entity.comfortDwellTime = Math.max(0, entity.comfortDwellTime - dt * 2.5);
       const stimulationRelief =
-        arbitration.chosen.action === "avoid_stress" ? 6.0 : 1.8;
+        arbitration.chosen.action === "avoid_trap" ? 6.0 : 2.0;
       drives.boredom = clamp(drives.boredom - stimulationRelief * dt, 0, 100);
     }
 
-    // High boredom gradually drains willpower, pushing the entity toward stimulation
     if (drives.boredom > 45) {
       const boredomWillpowerDrain =
         ((drives.boredom - 45) / 55) * 4.4 * tuning.boredomSensitivity;
@@ -470,14 +583,14 @@ export class AutonomousSimulation {
       );
     }
 
-    // Energy expenditure: moving costs energy; chasing impulses burns extra adrenaline
+    // Energy expenditure
     const baseEnergyDrain =
       arbitration.chosen.action === "rest"
         ? 0
         : 1.5 + speedRatio * 2.4 + (arbitration.isOverride ? 1.1 : 0);
     drives.energy = clamp(drives.energy - baseEnergyDrain * dt, 0, 100);
 
-    // Dopamine naturally decays toward a tolerance-suppressed floor
+    // Dopamine natural decay
     const naturalDopamineFloor = clamp(32 - drives.tolerance * 0.24, 6, 32);
     const dopamineDecayRate = drives.dopamine > naturalDopamineFloor ? 4.4 : 0.8;
     if (drives.dopamine > naturalDopamineFloor) {
@@ -492,14 +605,13 @@ export class AutonomousSimulation {
       );
     }
 
-    // Tolerance slowly recovers when abstaining from rewards
+    // Tolerance recovery when abstaining
     const abstaining = entity.timeSinceLastReward > 3.2;
     if (abstaining && drives.tolerance > 0) {
-      const naturalDetox = 1.4;
-      drives.tolerance = clamp(drives.tolerance - naturalDetox * dt, 0, 100);
+      drives.tolerance = clamp(drives.tolerance - 1.4 * dt, 0, 100);
     }
 
-    // Withdrawal stress from high tolerance + falling dopamine
+    // Withdrawal stress
     if (arbitration.withdrawalActive) {
       drives.stress = clamp(
         drives.stress + arbitration.withdrawalRate * dt,
@@ -528,36 +640,119 @@ export class AutonomousSimulation {
         );
       }
     } else {
-      // Gentle baseline stress settlement when safe
       drives.stress = clamp(drives.stress - 0.85 * dt, 0, 100);
       if (drives.tolerance < 14) {
         this.lastWithdrawalLogged = false;
       }
     }
 
-    // Willpower: resisting an impulse costs executive effort; low energy drains willpower
+    // Willpower consumption / recovery
     if (
       !arbitration.isOverride &&
       arbitration.impulse.score > 45 &&
       arbitration.impulse.action !== arbitration.rational.action
     ) {
-      // Active self-control consumes willpower over time
-      drives.willpower = clamp(drives.willpower - 2.6 * dt, 0, 100);
+      const resistDrain =
+        arbitration.patternTensionActive ? 3.2 : 2.6;
+      drives.willpower = clamp(drives.willpower - resistDrain * dt, 0, 100);
     } else if (arbitration.isOverride) {
-      // Surrendering to impulse erodes executive reserve slightly
       drives.willpower = clamp(drives.willpower - 1.4 * dt, 0, 100);
     } else if (drives.energy > 55 && drives.stress < 40 && drives.boredom < 55) {
       drives.willpower = clamp(drives.willpower + 2.2 * dt, 0, 100);
     }
 
-    // 6. Node interactions (Recharge, Reward, Stress Triggers)
+    // 7. Node interactions (Recharge, Reward, Familiar/Chaotic Masked Triggers)
     this.applyNodeInteractions(dt);
 
-    // 7. Update trail & visual feedback pulses
+    // 8. Update trail & visual feedback pulses
     this.updateTrailAndPulses(dt);
 
-    // 8. Record meaningful decision transitions in the live decision log
+    // 9. Record meaningful decision transitions & tension in the decision log
     this.maybeLogDecision();
+  }
+
+  private processDelayedEffects(dt: number): void {
+    const entity = this.state.entity;
+    const drives = entity.drives;
+
+    for (let i = entity.delayedEffects.length - 1; i >= 0; i--) {
+      const effect = entity.delayedEffects[i];
+      effect.remainingTime -= dt;
+      if (effect.remainingTime > 0) continue;
+
+      entity.delayedEffects.splice(i, 1);
+
+      // Deliver the delayed masked-trigger penalty
+      drives.stress = clamp(drives.stress + effect.stressSpike, 0, 100);
+      drives.energy = clamp(drives.energy - effect.energyDrain, 0, 100);
+      drives.willpower = clamp(drives.willpower - effect.willpowerDrain, 0, 100);
+
+      // Update Hindsight Memory for this node
+      let mem = entity.nodeMemory[effect.sourceNodeId];
+      if (!mem) {
+        mem = {
+          nodeId: effect.sourceNodeId,
+          nodeType: effect.sourceNodeType,
+          label: effect.sourceNodeLabel,
+          interactions: 1,
+          painfulContacts: 0,
+          totalStressCost: 0,
+          totalEnergyCost: 0,
+          flaggedAsTrap: false,
+          flaggedAt: null,
+          lastContactAt: this.state.time,
+        };
+        entity.nodeMemory[effect.sourceNodeId] = mem;
+      }
+
+      mem.painfulContacts += 1;
+      mem.totalStressCost += effect.stressSpike;
+      mem.totalEnergyCost += effect.energyDrain;
+
+      this.addPulse(
+        "delayed_spike",
+        entity.position.x,
+        entity.position.y - 22,
+        `Delayed Spike +${Math.round(effect.stressSpike)} Stress  -${Math.round(
+          effect.energyDrain
+        )} En`
+      );
+
+      // After 2+ painful contacts, Rational Mind flags the node as a known trap
+      if (mem.painfulContacts >= 2 && !mem.flaggedAsTrap) {
+        mem.flaggedAsTrap = true;
+        mem.flaggedAt = this.state.time;
+
+        this.addPulse(
+          "pattern",
+          entity.position.x,
+          entity.position.y - 40,
+          "LEARNED PATTERN: KNOWN TRAP"
+        );
+        this.pushLog(
+          "pattern",
+          `Learned pattern: ${mem.label} flagged as known trap (high stress cost — ${mem.painfulContacts} painful contacts).`
+        );
+      } else if (mem.flaggedAsTrap) {
+        this.pushLog(
+          "event",
+          `Delayed fallout from known trap ${mem.label}: +${Math.round(
+            effect.stressSpike
+          )} stress, -${Math.round(effect.energyDrain)} energy (${
+            mem.painfulContacts
+          } painful hits).`
+        );
+      } else {
+        this.pushLog(
+          "event",
+          `Delayed fallout from ${mem.label}: +${Math.round(
+            effect.stressSpike
+          )} stress, -${Math.round(effect.energyDrain)} energy (${
+            mem.painfulContacts
+          }/2 hits to learn pattern).`
+        );
+      }
+    }
   }
 
   private updateMovement(dt: number): void {
@@ -565,11 +760,10 @@ export class AutonomousSimulation {
     const { chosen, isOverride } = entity.arbitration;
     const drives = entity.drives;
 
-    // Fatigue slows the agent down, though adrenaline during an impulse override pushes harder
     const fatigueFactor = 0.48 + 0.52 * (drives.energy / 100);
     const baseMaxSpeed = isOverride
       ? 128 * (0.72 + 0.28 * fatigueFactor)
-      : chosen.action === "avoid_stress"
+      : chosen.action === "avoid_trap"
         ? 124 * fatigueFactor
         : chosen.action === "wander"
           ? 64 * fatigueFactor
@@ -585,10 +779,12 @@ export class AutonomousSimulation {
       const dist = Math.hypot(toTarget.x, toTarget.y);
 
       if (chosen.action === "rest" && dist < 14) {
-        // Gently settle inside the recharge node
         desiredVel = { x: toTarget.x * 0.8, y: toTarget.y * 0.8 };
-      } else if (chosen.action === "consume_reward" && dist < 12) {
-        // Slight restless orbit/hover inside the reward node
+      } else if (
+        (chosen.action === "consume_reward" ||
+          chosen.action === "engage_chaotic") &&
+        dist < 14
+      ) {
         const angle = this.state.time * 2.8;
         desiredVel = {
           x: Math.cos(angle) * 18,
@@ -604,24 +800,29 @@ export class AutonomousSimulation {
       }
     }
 
-    // Subtle repulsion from stress triggers unless desperately chasing a reward right through it
-    const stressAvoidanceWeight = isOverride ? 0.25 : 1.0;
-    for (const node of this.state.nodes) {
-      if (node.type !== "stress") continue;
-      const d = distance(entity.position, node.position);
-      if (d < node.influenceRadius * 1.1 && d > 1) {
-        const push = normalize({
-          x: entity.position.x - node.position.x,
-          y: entity.position.y - node.position.y,
-        });
-        const strength =
-          (1 - d / (node.influenceRadius * 1.1)) * 95 * stressAvoidanceWeight;
-        desiredVel.x += push.x * strength;
-        desiredVel.y += push.y * strength;
+    // Subtle repulsion ONLY from nodes Rational has flagged as known traps,
+    // and suppressed when Impulse is actively overriding to chase that node
+    const chasingChaotic =
+      chosen.action === "seek_chaotic" || chosen.action === "engage_chaotic";
+    const trapAvoidanceWeight = isOverride ? (chasingChaotic ? 0.0 : 0.25) : 1.0;
+
+    if (trapAvoidanceWeight > 0) {
+      for (const node of this.state.nodes) {
+        if (!entity.nodeMemory[node.id]?.flaggedAsTrap) continue;
+        const d = distance(entity.position, node.position);
+        if (d < node.influenceRadius * 1.1 && d > 1) {
+          const push = normalize({
+            x: entity.position.x - node.position.x,
+            y: entity.position.y - node.position.y,
+          });
+          const strength =
+            (1 - d / (node.influenceRadius * 1.1)) * 95 * trapAvoidanceWeight;
+          desiredVel.x += push.x * strength;
+          desiredVel.y += push.y * strength;
+        }
       }
     }
 
-    // Smooth steering acceleration
     const steerAlpha = clamp(dt * 5.2, 0, 1);
     entity.velocity.x += (desiredVel.x - entity.velocity.x) * steerAlpha;
     entity.velocity.y += (desiredVel.y - entity.velocity.y) * steerAlpha;
@@ -662,17 +863,25 @@ export class AutonomousSimulation {
 
       if (node.type === "recharge") {
         if (d <= node.radius + entity.radius + 4) {
-          // Restorative effects: energy, calm, willpower (blunted by boredom), and accelerated tolerance reset
+          const mem = this.getOrCreateMemory(node);
+          if (this.state.time - mem.lastContactAt > 3.5 || mem.interactions === 0) {
+            mem.interactions += 1;
+          }
+          mem.lastContactAt = this.state.time;
+
           drives.energy = clamp(drives.energy + 16.5 * dt, 0, 100);
           drives.stress = clamp(drives.stress - 11.5 * dt, 0, 100);
-          const boredomRecoveryFactor = clamp(1 - (drives.boredom - 35) / 55, 0.15, 1);
+          const boredomRecoveryFactor = clamp(
+            1 - (drives.boredom - 35) / 55,
+            0.15,
+            1
+          );
           drives.willpower = clamp(
             drives.willpower + 11.0 * boredomRecoveryFactor * dt,
             0,
             100
           );
           drives.tolerance = clamp(drives.tolerance - 4.8 * dt, 0, 100);
-          // Mild healthy baseline dopamine stabilization (never causes tolerance)
           if (drives.dopamine < 44) {
             drives.dopamine = clamp(drives.dopamine + 4.0 * dt, 0, 44);
           }
@@ -689,19 +898,19 @@ export class AutonomousSimulation {
         }
       } else if (node.type === "reward") {
         if (d <= node.radius + entity.radius + 4 && node.cooldown <= 0) {
-          // Discrete High-Dopamine Reward hit with diminishing returns + tolerance buildup
+          const mem = this.getOrCreateMemory(node);
+          mem.interactions += 1;
+          mem.lastContactAt = this.state.time;
+
           const efficiency = entity.arbitration.dopamineEfficiency;
           const baseSpike = 38;
           const actualDopamineGain = baseSpike * efficiency;
 
           drives.dopamine = clamp(drives.dopamine + actualDopamineGain, 0, 100);
-          // Temporary numbing of stress, also diminishing with tolerance
           const stressRelief = 16 * (0.35 + 0.65 * efficiency);
           drives.stress = clamp(drives.stress - stressRelief, 0, 100);
-          // Strong stimulation sharply relieves boredom
           drives.boredom = clamp(drives.boredom - 44, 0, 100);
 
-          // Tolerance rises steeply with each hit; energy and willpower pay a cost
           const toleranceGain = 14.5 + (1 - efficiency) * 4;
           drives.tolerance = clamp(drives.tolerance + toleranceGain, 0, 100);
           drives.energy = clamp(drives.energy - 5.5, 0, 100);
@@ -731,24 +940,55 @@ export class AutonomousSimulation {
             )}%.`
           );
         }
-      } else if (node.type === "stress") {
-        if (d <= node.influenceRadius) {
-          const proximity = 1 - d / node.influenceRadius;
-          const stressDelta = (12 + proximity * 24) * dt;
-          const willpowerDrain = (5 + proximity * 12) * dt;
+      } else if (node.type === "chaotic") {
+        // Masked Trigger: emits warm allure aura, gives fleeting illusion on contact,
+        // then secretly schedules a delayed stress spike & energy drain.
+        if (d <= node.radius + entity.radius + 6 && node.cooldown <= 0) {
+          const mem = this.getOrCreateMemory(node);
+          mem.interactions += 1;
+          mem.lastContactAt = this.state.time;
 
-          drives.stress = clamp(drives.stress + stressDelta, 0, 100);
-          drives.willpower = clamp(drives.willpower - willpowerDrain, 0, 100);
-          drives.energy = clamp(drives.energy - 2.5 * proximity * dt, 0, 100);
-          drives.boredom = clamp(drives.boredom - 12 * proximity * dt, 0, 100);
+          // Brief deceptive relief / familiarity flicker upon touch
+          drives.boredom = clamp(drives.boredom - 16, 0, 100);
+          drives.stress = clamp(drives.stress - 3.5, 0, 100);
+          drives.dopamine = clamp(drives.dopamine + 5.5, 0, 100);
 
-          if (proximity > 0.45 && this.state.time - this.lastPulseTime > 2.0) {
-            this.lastPulseTime = this.state.time;
-            this.addPulse(
-              "stress",
-              node.position.x,
-              node.position.y - node.radius,
-              "+Stress  -Willpower"
+          entity.comfortDwellTime = 0;
+          entity.chaoticContactsCount += 1;
+
+          node.cooldown = 3.5;
+          node.intensity = 0.42;
+
+          // Schedule hidden delayed stress spike + energy drain
+          const delaySeconds = 1.9;
+          entity.delayedEffects.push({
+            id: this.nextId("delay"),
+            sourceNodeId: node.id,
+            sourceNodeLabel: node.label,
+            sourceNodeType: node.type,
+            remainingTime: delaySeconds,
+            totalDelay: delaySeconds,
+            stressSpike: 24,
+            energyDrain: 14,
+            willpowerDrain: 9,
+          });
+
+          this.addPulse(
+            "chaotic",
+            node.position.x,
+            node.position.y - node.radius,
+            mem.flaggedAsTrap ? "Familiar Relapse..." : "Familiar Allure..."
+          );
+
+          if (mem.flaggedAsTrap) {
+            this.pushLog(
+              "override",
+              `Contacted known trap ${node.label} despite learned pattern — delayed stress spike incoming.`
+            );
+          } else {
+            this.pushLog(
+              "event",
+              `Touched ${node.label} (allure felt comforting) — hidden fallout brewing.`
             );
           }
         }
@@ -793,10 +1033,13 @@ export class AutonomousSimulation {
     const actualActionChanged = arb.chosen.action !== this.lastLoggedActualAction;
     const rationalChanged = arb.rational.action !== this.lastLoggedRationalAction;
     const targetChanged = arb.chosen.targetNodeId !== this.lastLoggedTargetId;
+    const tensionStarted =
+      arb.patternTensionActive && !this.lastLoggedPatternTension;
 
     const elapsed = this.state.time - this.lastLogTime;
     const shouldLog =
       mindChanged ||
+      (tensionStarted && elapsed >= 0.5) ||
       (actualActionChanged && elapsed >= 0.65) ||
       (rationalChanged && arb.isOverride && elapsed >= 1.2) ||
       (targetChanged && elapsed >= 1.2);
@@ -810,21 +1053,36 @@ export class AutonomousSimulation {
           "override",
           this.state.entity.position.x,
           this.state.entity.position.y - 22,
-          "IMPULSE OVERRIDE"
+          arb.patternTensionActive ? "IMPRINT OVERRIDE" : "IMPULSE OVERRIDE"
         );
       } else {
         this.state.entity.rationalCount += 1;
       }
     }
 
+    const imprintLabel = IMPRINT_PROFILES[arb.imprint].shortLabel;
     const kind: DecisionLogKind = arb.isOverride ? "override" : "rational";
-    const summary = arb.isOverride
-      ? `Impulse overrode Rational (${formatActionLabel(
-          arb.rational.action
-        )} -> ${formatActionLabel(arb.chosen.action)})`
-      : mindChanged
-        ? `Rational regained control -> ${formatActionLabel(arb.chosen.action)}`
-        : `Rational chose ${formatActionLabel(arb.chosen.action)}`;
+
+    let summary: string;
+    if (arb.isOverride && arb.patternTensionActive) {
+      summary = `${imprintLabel} imprint overrode Learned Pattern (${formatActionLabel(
+        arb.rational.action
+      )} -> ${formatActionLabel(arb.chosen.action)})`;
+    } else if (arb.isOverride) {
+      summary = `Impulse overrode Rational (${formatActionLabel(
+        arb.rational.action
+      )} -> ${formatActionLabel(arb.chosen.action)})`;
+    } else if (arb.patternTensionActive) {
+      summary = `Rational resisted ${imprintLabel} trap pull -> ${formatActionLabel(
+        arb.chosen.action
+      )}`;
+    } else if (mindChanged) {
+      summary = `Rational regained control -> ${formatActionLabel(
+        arb.chosen.action
+      )}`;
+    } else {
+      summary = `Rational chose ${formatActionLabel(arb.chosen.action)}`;
+    }
 
     this.pushLog(kind, summary);
 
@@ -832,6 +1090,7 @@ export class AutonomousSimulation {
     this.lastLoggedActualAction = arb.chosen.action;
     this.lastLoggedRationalAction = arb.rational.action;
     this.lastLoggedTargetId = arb.chosen.targetNodeId;
+    this.lastLoggedPatternTension = arb.patternTensionActive;
     this.lastLogTime = this.state.time;
   }
 
@@ -845,9 +1104,13 @@ export class AutonomousSimulation {
       kind,
       rationalAction: arb.rational.action,
       rationalReason: arb.rational.reason,
+      impulseAction: arb.impulse.action,
+      impulseReason: arb.impulse.reason,
       actualAction: arb.chosen.action,
       actualReason: arb.chosen.reason,
       override: arb.isOverride,
+      patternTension: arb.patternTensionActive,
+      imprint: entity.imprint,
       summary,
       drivesSnapshot: { ...entity.drives },
     };
@@ -870,8 +1133,8 @@ export class AutonomousSimulation {
       x,
       y,
       text,
-      ttl: 1.55,
-      maxTtl: 1.55,
+      ttl: 1.75,
+      maxTtl: 1.75,
     });
   }
 
@@ -883,7 +1146,6 @@ export class AutonomousSimulation {
       ? this.state.nodes.filter((n) => n.type === "recharge")
       : [];
 
-    // Spread around the arena, avoiding camping right back on top of Recharge Nodes
     let bestCandidate: Vec2 = { x: w * 0.5, y: h * 0.5 };
     let bestScore = -Infinity;
 
@@ -895,7 +1157,10 @@ export class AutonomousSimulation {
       const distFromSelf = distance(from, candidate);
       let minRechargeDist = 260;
       for (const r of rechargeNodes) {
-        minRechargeDist = Math.min(minRechargeDist, distance(candidate, r.position));
+        minRechargeDist = Math.min(
+          minRechargeDist,
+          distance(candidate, r.position)
+        );
       }
 
       const score = Math.min(distFromSelf, 260) + minRechargeDist * 0.8;
