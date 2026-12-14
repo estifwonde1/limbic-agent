@@ -2,48 +2,77 @@
 
 import React, { useState } from "react";
 import {
+  DOMAIN_SPECS,
   formatActionLabel,
-  IMPRINT_ORDER,
-  IMPRINT_PROFILES,
+  PASSION_DOMAINS,
+  SKILL_CORE_PASSION_THRESHOLD,
+  SKILL_FLOW_THRESHOLD,
+  SKILL_FRUSTRATION_THRESHOLD,
+  UPBRINGING_ORDER,
+  UPBRINGING_PROFILES,
 } from "@/engine/brain";
 import type {
-  ImprintProfile,
+  PassionDomain,
   SimulationState,
   TuningParams,
+  UpbringingArchetype,
 } from "@/engine/types";
 
 interface MindInspectorProps {
   state: SimulationState;
-  onImprintChange: (imprint: ImprintProfile) => void;
+  onSelectEntity: (entityId: string) => void;
+  onRemoveEntity: (entityId: string) => void;
+  onUpbringingChange: (entityId: string, upbringing: UpbringingArchetype) => void;
   onTuningChange: (partial: Partial<TuningParams>) => void;
   onResetTuning: () => void;
 }
 
 type InspectorTab = "decision" | "tune" | "guide";
 
-const IMPRINT_ACCENTS: Record<
-  ImprintProfile,
+const UPBRINGING_ACCENTS: Record<
+  UpbringingArchetype,
   { badge: string; activeCard: string; dot: string }
 > = {
-  "chaos-bonded": {
+  secure: {
+    badge: "border-emerald-500/45 bg-emerald-500/10 text-emerald-300",
+    activeCard: "border-emerald-500/60 bg-emerald-500/15 text-emerald-200",
+    dot: "bg-emerald-400",
+  },
+  chaotic: {
     badge: "border-amber-500/45 bg-amber-500/10 text-amber-300",
     activeCard: "border-amber-500/60 bg-amber-500/15 text-amber-200",
     dot: "bg-amber-400",
-  },
-  "approval-seeker": {
-    badge: "border-fuchsia-500/45 bg-fuchsia-500/10 text-fuchsia-300",
-    activeCard: "border-fuchsia-500/60 bg-fuchsia-500/15 text-fuchsia-200",
-    dot: "bg-fuchsia-400",
   },
   avoidant: {
     badge: "border-sky-500/45 bg-sky-500/10 text-sky-300",
     activeCard: "border-sky-500/60 bg-sky-500/15 text-sky-200",
     dot: "bg-sky-400",
   },
-  secure: {
-    badge: "border-emerald-500/45 bg-emerald-500/10 text-emerald-300",
-    activeCard: "border-emerald-500/60 bg-emerald-500/15 text-emerald-200",
-    dot: "bg-emerald-400",
+  strict: {
+    badge: "border-rose-500/45 bg-rose-500/10 text-rose-300",
+    activeCard: "border-rose-500/60 bg-rose-500/15 text-rose-200",
+    dot: "bg-rose-400",
+  },
+};
+
+const DOMAIN_ACCENTS: Record<
+  PassionDomain,
+  { bar: string; text: string; badge: string }
+> = {
+  art: {
+    bar: "bg-orange-400",
+    text: "text-orange-300",
+    badge: "border-orange-500/50 bg-orange-500/15 text-orange-200",
+  },
+  science: {
+    bar: "bg-sky-400",
+    text: "text-sky-300",
+    badge: "border-sky-500/50 bg-sky-500/15 text-sky-200",
+  },
+  rhythm: {
+    bar: "bg-violet-400",
+    text: "text-violet-300",
+    badge: "border-violet-500/50 bg-violet-500/15 text-violet-200",
   },
 };
 
@@ -64,11 +93,11 @@ function MiniMeter({
 }: MiniMeterProps) {
   const pct = Math.max(0, Math.min(100, Math.round(value)));
   return (
-    <div className="space-y-1">
-      <div className="flex items-baseline justify-between gap-1 text-[11px]">
+    <div className="space-y-0.5">
+      <div className="flex items-baseline justify-between gap-1 text-[10.5px]">
         <span className="truncate font-medium text-zinc-300">{label}</span>
         <div className="flex shrink-0 items-baseline gap-1 font-mono">
-          {tag && <span className={`text-[9px] ${tagClass}`}>{tag}</span>}
+          {tag && <span className={`text-[8.5px] ${tagClass}`}>{tag}</span>}
           <span className="w-7 text-right tabular-nums text-zinc-200">
             {pct}%
           </span>
@@ -137,14 +166,37 @@ function formatSimTime(seconds: number): string {
 
 export function MindInspector({
   state,
-  onImprintChange,
+  onSelectEntity,
+  onRemoveEntity,
+  onUpbringingChange,
   onTuningChange,
   onResetTuning,
 }: MindInspectorProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>("decision");
 
-  const { entity, decisionLog, time, tuning } = state;
-  const { drives, arbitration, imprint, nodeMemory, delayedEffects } = entity;
+  const { entities, selectedEntityId, time, tuning } = state;
+  const entity =
+    entities.find((e) => e.id === selectedEntityId) ?? entities[0];
+
+  if (!entity) {
+    return null;
+  }
+
+  const {
+    drives,
+    arbitration,
+    upbringing,
+    skills,
+    corePassion,
+    inFlowState,
+    flowDomain,
+    frustrated,
+    nodeMemory,
+    delayedEffects,
+    socialState,
+    decisionLog,
+  } = entity;
+
   const {
     rational,
     impulse,
@@ -160,8 +212,8 @@ export function MindInspector({
     patternTensionActive,
   } = arbitration;
 
-  const imprintSpec = IMPRINT_PROFILES[imprint];
-  const imprintAccent = IMPRINT_ACCENTS[imprint];
+  const upbringingSpec = UPBRINGING_PROFILES[upbringing];
+  const upbringingAccent = UPBRINGING_ACCENTS[upbringing];
 
   const memoryEntries = Object.values(nodeMemory).sort(
     (a, b) =>
@@ -181,81 +233,144 @@ export function MindInspector({
   const visibleLogs = decisionLog.slice(0, 20);
 
   return (
-    <aside className="flex h-full min-h-0 flex-col gap-2.5 overflow-hidden">
-      {/* Compact Active Mind Header */}
-      <section className="shrink-0 rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-3 py-2.5">
+    <aside className="flex h-full min-h-0 flex-col gap-2 overflow-hidden">
+      {/* Compact Active Entity & Mind Header */}
+      <section className="shrink-0 rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-3 py-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${
-                isOverride
-                  ? patternTensionActive
-                    ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]"
-                    : "bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.85)]"
-                  : "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
+                inFlowState
+                  ? "bg-teal-400 shadow-[0_0_8px_rgba(45,212,191,0.9)]"
+                  : isOverride
+                    ? patternTensionActive
+                      ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]"
+                      : "bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.85)]"
+                    : "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
               }`}
             />
             <span
               className={`truncate font-mono text-[11px] font-semibold tracking-wider ${
-                isOverride
-                  ? patternTensionActive
-                    ? "text-amber-300"
-                    : "text-fuchsia-300"
-                  : "text-emerald-300"
+                inFlowState
+                  ? "text-teal-300"
+                  : isOverride
+                    ? patternTensionActive
+                      ? "text-amber-300"
+                      : "text-fuchsia-300"
+                    : "text-emerald-300"
               }`}
             >
-              {isOverride
-                ? patternTensionActive
-                  ? "IMPRINT OVERRIDE"
-                  : "IMPULSE OVERRIDE"
-                : patternTensionActive
-                  ? "RATIONAL RESISTING"
-                  : "RATIONAL IN CONTROL"}
+              {entity.name} ·{" "}
+              {inFlowState && flowDomain
+                ? `FLOW (${DOMAIN_SPECS[flowDomain].shortLabel.toUpperCase()})`
+                : isOverride
+                  ? patternTensionActive
+                    ? "UPBRINGING OVERRIDE"
+                    : "IMPULSE OVERRIDE"
+                  : frustrated
+                    ? "FRUSTRATED PRACTICE"
+                    : patternTensionActive
+                      ? "RATIONAL RESISTING"
+                      : "RATIONAL CONTROL"}
             </span>
           </div>
-          <span className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-500">
-            t={formatSimTime(time)}
-          </span>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {entities.length > 1 && (
+              <div className="flex items-center gap-0.5 rounded-md border border-zinc-800 bg-zinc-950/70 p-0.5">
+                {entities.map((ent) => {
+                  const active = ent.id === entity.id;
+                  return (
+                    <button
+                      key={ent.id}
+                      type="button"
+                      onClick={() => onSelectEntity(ent.id)}
+                      title={`Inspect ${ent.name} (${UPBRINGING_PROFILES[ent.upbringing].label})`}
+                      className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[9.5px] transition-colors ${
+                        active
+                          ? "bg-zinc-800 text-zinc-100"
+                          : "text-zinc-500 hover:text-zinc-300"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          UPBRINGING_ACCENTS[ent.upbringing].dot
+                        }`}
+                      />
+                      {ent.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <span className="font-mono text-[10px] tabular-nums text-zinc-500">
+              {formatSimTime(time)}
+            </span>
+          </div>
         </div>
 
-        <div className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+        <div className="mt-1.5 flex flex-wrap items-center gap-1 font-mono text-[9.5px] text-zinc-400">
           <button
             type="button"
             onClick={() => setActiveTab("tune")}
-            title="Click to switch Early Imprint in Tune tab"
-            className={`rounded border px-1.5 py-0.5 transition-opacity hover:opacity-90 ${imprintAccent.badge}`}
+            title="Click to change Formative Upbringing in Tune tab"
+            className={`rounded border px-1.5 py-0.5 transition-opacity hover:opacity-90 ${upbringingAccent.badge}`}
           >
-            {imprintSpec.shortLabel}
+            {upbringingSpec.label}
           </button>
+
+          {corePassion && (
+            <span
+              className={`rounded border px-1.5 py-0.5 font-semibold ${DOMAIN_ACCENTS[corePassion].badge}`}
+            >
+              ★ {DOMAIN_SPECS[corePassion].label} Passion
+            </span>
+          )}
+
+          {inFlowState && flowDomain && (
+            <span className="rounded border border-teal-500/45 bg-teal-500/15 px-1.5 py-0.5 text-teal-200">
+              FLOW · Clean DA
+            </span>
+          )}
+
+          {socialState.label && (
+            <span
+              className={`rounded border px-1.5 py-0.5 ${
+                socialState.activeReaction === "soothed" ||
+                socialState.activeReaction === "co_regulating"
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                  : socialState.activeReaction === "crowded"
+                    ? "border-sky-500/45 bg-sky-500/12 text-sky-300"
+                    : "border-amber-500/45 bg-amber-500/12 text-amber-300"
+              }`}
+            >
+              {socialState.label}
+            </span>
+          )}
+
           <span className="rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5">
-            Overrides:{" "}
+            OVR:{" "}
             <strong className="text-fuchsia-300">{entity.overrideCount}</strong>
           </span>
-          <span className="rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5">
-            Traps:{" "}
-            <strong
-              className={
-                knownTrapsCount > 0 ? "text-rose-300" : "text-zinc-300"
-              }
-            >
-              {knownTrapsCount}
-            </strong>
-          </span>
-          {patternTensionActive && (
-            <span className="rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-amber-200">
-              TENSION
+
+          {knownTrapsCount > 0 && (
+            <span className="rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5">
+              Traps: <strong className="text-rose-300">{knownTrapsCount}</strong>
             </span>
           )}
+
           {delayedEffects.length > 0 && (
             <span className="rounded border border-rose-500/45 bg-rose-500/15 px-1.5 py-0.5 text-rose-300">
-              DELAYED HIT ({delayedEffects[0].remainingTime.toFixed(1)}s)
+              DELAYED ({delayedEffects[0].remainingTime.toFixed(1)}s)
             </span>
           )}
+
           {cueTemptationActive && (
             <span className="rounded border border-fuchsia-500/40 bg-fuchsia-500/10 px-1.5 py-0.5 text-fuchsia-300">
               CUE ×{cueMultiplier.toFixed(1)}
             </span>
           )}
+
           {withdrawalActive && (
             <span className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-rose-300">
               W/D +{withdrawalRate.toFixed(1)}/s
@@ -264,18 +379,19 @@ export function MindInspector({
         </div>
       </section>
 
-      {/* Compact 2-Column Neuro Telemetry */}
-      <section className="shrink-0 rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-3 py-2.5">
-        <div className="mb-2 flex items-center justify-between">
+      {/* Compact Drives + Emerging Passions Strip */}
+      <section className="shrink-0 rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-3 py-2">
+        <div className="mb-1.5 flex items-center justify-between">
           <h2 className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
             Neuro Telemetry
           </h2>
           <span className="font-mono text-[10px] text-zinc-500">
-            Craving {Math.round(cravingLevel)}%
+            Craving {Math.round(cravingLevel)}% · Stress ×
+            {entity.stressSensitivity.toFixed(2)}
           </span>
         </div>
 
-        <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+        <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
           <MiniMeter
             label="Energy"
             value={drives.energy}
@@ -296,21 +412,31 @@ export function MindInspector({
             value={drives.stress}
             barClass="bg-rose-400"
             tag={
-              delayedEffects.length > 0
-                ? "Brewing"
-                : withdrawalActive
-                  ? "W/D"
-                  : undefined
+              frustrated
+                ? "Frust"
+                : delayedEffects.length > 0
+                  ? "Brewing"
+                  : withdrawalActive
+                    ? "W/D"
+                    : undefined
             }
-            tagClass="text-rose-400"
+            tagClass={frustrated ? "text-orange-400" : "text-rose-400"}
           />
           <MiniMeter
             label="Dopamine"
             value={drives.dopamine}
-            barClass="bg-fuchsia-400"
-            tag={`Ret ${Math.round(dopamineEfficiency * 100)}%`}
+            barClass={inFlowState ? "bg-teal-400" : "bg-fuchsia-400"}
+            tag={
+              inFlowState
+                ? "Clean"
+                : `Ret ${Math.round(dopamineEfficiency * 100)}%`
+            }
             tagClass={
-              dopamineEfficiency < 0.5 ? "text-amber-400" : "text-zinc-500"
+              inFlowState
+                ? "text-teal-300"
+                : dopamineEfficiency < 0.5
+                  ? "text-amber-400"
+                  : "text-zinc-500"
             }
           />
           <MiniMeter
@@ -334,6 +460,89 @@ export function MindInspector({
             tag={drives.boredom >= 58 ? "Restless" : undefined}
             tagClass="text-violet-400"
           />
+          <div className="col-span-2">
+            <MiniMeter
+              label="Curiosity"
+              value={drives.curiosity}
+              barClass="bg-cyan-400"
+              tag={
+                drives.curiosity >= 60
+                  ? "Seeking Novelty"
+                  : drives.curiosity <= 25
+                    ? "Habituated"
+                    : "Active"
+              }
+              tagClass={
+                drives.curiosity >= 60 ? "text-cyan-300" : "text-zinc-500"
+              }
+            />
+          </div>
+        </div>
+
+        {/* Emerging Passion / Domain Skill Bars */}
+        <div className="mt-2 border-t border-zinc-800/80 pt-1.5">
+          <div className="mb-1 flex items-center justify-between font-mono text-[9.5px]">
+            <span className="font-semibold uppercase tracking-wider text-zinc-400">
+              Domain Skills &amp; Passions
+            </span>
+            <span className="text-[8.5px] text-zinc-500">
+              &lt;20 Frust · 35 Flow · 60 ★
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {PASSION_DOMAINS.map((domain) => {
+              const val = Math.round(skills[domain]);
+              const spec = DOMAIN_SPECS[domain];
+              const accent = DOMAIN_ACCENTS[domain];
+              const isCore = corePassion === domain;
+              const isFlow = val >= SKILL_FLOW_THRESHOLD;
+              const isFrust = val > 0 && val < SKILL_FRUSTRATION_THRESHOLD;
+
+              return (
+                <div key={domain} className="space-y-0.5">
+                  <div className="flex items-baseline justify-between font-mono text-[9.5px]">
+                    <span
+                      className={`font-medium ${
+                        isCore || (inFlowState && flowDomain === domain)
+                          ? accent.text
+                          : "text-zinc-300"
+                      }`}
+                    >
+                      {isCore ? "★ " : ""}
+                      {spec.label}
+                    </span>
+                    <span className="tabular-nums text-zinc-300">{val}</span>
+                  </div>
+                  <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-zinc-800/90">
+                    <div
+                      className={`h-full rounded-full transition-all duration-150 ${accent.bar}`}
+                      style={{ width: `${Math.min(100, val)}%` }}
+                    />
+                    {/* Threshold ticks at 35% (Flow) and 60% (Core Passion) */}
+                    <span
+                      className="pointer-events-none absolute top-0 bottom-0 w-px bg-zinc-500/60"
+                      style={{ left: `${SKILL_FLOW_THRESHOLD}%` }}
+                    />
+                    <span
+                      className="pointer-events-none absolute top-0 bottom-0 w-px bg-amber-300/60"
+                      style={{ left: `${SKILL_CORE_PASSION_THRESHOLD}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between font-mono text-[8px] text-zinc-500">
+                    <span>
+                      {isCore
+                        ? "Core Passion"
+                        : isFlow
+                          ? "Flow Ready"
+                          : isFrust
+                            ? "Learning"
+                            : "Untapped"}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       </section>
 
@@ -373,7 +582,7 @@ export function MindInspector({
         </div>
 
         {/* Tab Body */}
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-2.5">
           {activeTab === "decision" && (
             <div className="flex min-h-0 flex-1 flex-col gap-2">
               {/* Side-by-Side Rational vs. Impulse Score Comparison */}
@@ -382,21 +591,33 @@ export function MindInspector({
                 <div
                   className={`flex flex-col rounded-lg border p-2 transition-colors ${
                     !isOverride
-                      ? "border-emerald-500/45 bg-emerald-500/[0.07]"
+                      ? inFlowState
+                        ? "border-teal-500/45 bg-teal-500/[0.07]"
+                        : "border-emerald-500/45 bg-emerald-500/[0.07]"
                       : "border-zinc-800/80 bg-zinc-950/60 opacity-80"
                   }`}
                 >
                   <div className="flex items-baseline justify-between gap-1">
-                    <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                    <span
+                      className={`font-mono text-[10px] font-semibold uppercase tracking-wider ${
+                        inFlowState ? "text-teal-300" : "text-emerald-400"
+                      }`}
+                    >
                       Rational
                     </span>
-                    <span className="font-mono text-sm font-bold tabular-nums text-emerald-300">
+                    <span
+                      className={`font-mono text-sm font-bold tabular-nums ${
+                        inFlowState ? "text-teal-200" : "text-emerald-300"
+                      }`}
+                    >
                       {Math.round(rational.score)}
                     </span>
                   </div>
                   <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-zinc-800">
                     <div
-                      className="h-full rounded-full bg-emerald-400 transition-all duration-150"
+                      className={`h-full rounded-full transition-all duration-150 ${
+                        inFlowState ? "bg-teal-400" : "bg-emerald-400"
+                      }`}
                       style={{
                         width: `${Math.max(
                           0,
@@ -407,7 +628,7 @@ export function MindInspector({
                   </div>
                   <div className="mt-1.5 flex items-center justify-between gap-1">
                     <span className="truncate rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-medium text-emerald-300">
-                      {formatActionLabel(rational.action)}
+                      {formatActionLabel(rational.action, rational.targetDomain)}
                     </span>
                     {patternTensionActive && (
                       <span className="shrink-0 font-mono text-[8px] font-semibold uppercase text-rose-300">
@@ -415,7 +636,7 @@ export function MindInspector({
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 line-clamp-2 text-[10px] leading-snug text-zinc-400">
+                  <p className="mt-1 line-clamp-2 text-[9.5px] leading-snug text-zinc-400">
                     {rational.reason}
                   </p>
                 </div>
@@ -474,7 +695,7 @@ export function MindInspector({
                           : "bg-fuchsia-500/15 text-fuchsia-300"
                       }`}
                     >
-                      {formatActionLabel(impulse.action)}
+                      {formatActionLabel(impulse.action, impulse.targetDomain)}
                     </span>
                     {allurePullActive ? (
                       <span className="shrink-0 font-mono text-[8px] font-semibold uppercase text-amber-300">
@@ -488,7 +709,7 @@ export function MindInspector({
                       )
                     )}
                   </div>
-                  <p className="mt-1 line-clamp-2 text-[10px] leading-snug text-zinc-400">
+                  <p className="mt-1 line-clamp-2 text-[9.5px] leading-snug text-zinc-400">
                     {impulse.reason}
                   </p>
                 </div>
@@ -496,15 +717,15 @@ export function MindInspector({
 
               {/* Compact Hindsight Memory Strip */}
               {memoryEntries.length > 0 && (
-                <div className="flex shrink-0 flex-wrap items-center gap-1 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5">
-                  <span className="mr-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-zinc-500">
+                <div className="flex shrink-0 flex-wrap items-center gap-1 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1">
+                  <span className="mr-0.5 font-mono text-[8.5px] font-semibold uppercase tracking-wider text-zinc-500">
                     Memory:
                   </span>
-                  {memoryEntries.slice(0, 5).map((mem) => (
+                  {memoryEntries.slice(0, 4).map((mem) => (
                     <span
                       key={mem.nodeId}
                       title={`${mem.label} (${mem.nodeType}) — ${mem.interactions} contacts, ${mem.painfulContacts} painful hits`}
-                      className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                      className={`rounded border px-1.5 py-0.2 font-mono text-[8.5px] ${
                         mem.flaggedAsTrap
                           ? "border-rose-500/45 bg-rose-500/12 text-rose-300"
                           : mem.painfulContacts > 0
@@ -514,7 +735,7 @@ export function MindInspector({
                     >
                       {mem.label}
                       {mem.flaggedAsTrap
-                        ? ` · TRAP (${mem.painfulContacts})`
+                        ? ` · TRAP`
                         : mem.painfulContacts > 0
                           ? ` · ${mem.painfulContacts}/2`
                           : ` · ×${mem.interactions}`}
@@ -523,11 +744,11 @@ export function MindInspector({
                 </div>
               )}
 
-              {/* Scrollable Decision Log showing Rational vs. Imprint Tension */}
+              {/* Scrollable Entity Decision Log */}
               <div className="flex min-h-0 flex-1 flex-col">
                 <div className="mb-1 flex shrink-0 items-center justify-between">
                   <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Decision Log
+                    {entity.name} Decision Log
                   </span>
                   <span className="font-mono text-[10px] text-zinc-500">
                     {visibleLogs.length}/20
@@ -544,43 +765,59 @@ export function MindInspector({
                       <div
                         key={entry.id}
                         className={`rounded-md border px-2 py-1.5 text-[11px] ${
-                          entry.kind === "pattern"
-                            ? "border-sky-500/40 bg-sky-500/[0.08]"
-                            : entry.kind === "override"
-                              ? entry.patternTension
-                                ? "border-amber-500/40 bg-amber-500/[0.07]"
-                                : "border-fuchsia-500/35 bg-fuchsia-500/[0.06]"
-                              : entry.kind === "event"
-                                ? "border-rose-500/25 bg-rose-500/[0.04]"
-                                : entry.patternTension
-                                  ? "border-emerald-500/35 bg-emerald-500/[0.06]"
-                                  : "border-zinc-800/80 bg-zinc-950/60"
+                          entry.kind === "passion"
+                            ? "border-amber-400/50 bg-amber-400/[0.09]"
+                            : entry.kind === "flow"
+                              ? "border-teal-500/40 bg-teal-500/[0.08]"
+                              : entry.kind === "social"
+                                ? "border-emerald-500/35 bg-emerald-500/[0.06]"
+                                : entry.kind === "pattern"
+                                  ? "border-sky-500/40 bg-sky-500/[0.08]"
+                                  : entry.kind === "override"
+                                    ? entry.patternTension
+                                      ? "border-amber-500/40 bg-amber-500/[0.07]"
+                                      : "border-fuchsia-500/35 bg-fuchsia-500/[0.06]"
+                                    : entry.kind === "event"
+                                      ? "border-rose-500/25 bg-rose-500/[0.04]"
+                                      : "border-zinc-800/80 bg-zinc-950/60"
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2 font-mono text-[9px]">
                           <div className="flex items-center gap-1.5">
                             <span
                               className={`font-semibold uppercase tracking-wider ${
-                                entry.kind === "pattern"
-                                  ? "text-sky-300"
-                                  : entry.kind === "override"
-                                    ? entry.patternTension
-                                      ? "text-amber-300"
-                                      : "text-fuchsia-300"
-                                    : entry.kind === "event"
-                                      ? "text-rose-300"
-                                      : "text-emerald-300"
+                                entry.kind === "passion"
+                                  ? "text-amber-300"
+                                  : entry.kind === "flow"
+                                    ? "text-teal-300"
+                                    : entry.kind === "social"
+                                      ? "text-emerald-300"
+                                      : entry.kind === "pattern"
+                                        ? "text-sky-300"
+                                        : entry.kind === "override"
+                                          ? entry.patternTension
+                                            ? "text-amber-300"
+                                            : "text-fuchsia-300"
+                                          : entry.kind === "event"
+                                            ? "text-rose-300"
+                                            : "text-emerald-300"
                               }`}
                             >
-                              {entry.kind === "pattern"
-                                ? "Pattern Learned"
-                                : entry.kind === "override"
-                                  ? entry.patternTension
-                                    ? "Imprint Override"
-                                    : "Override"
-                                  : entry.kind === "event"
-                                    ? "Event"
-                                    : "Rational"}
+                              {entry.kind === "passion"
+                                ? "Core Passion"
+                                : entry.kind === "flow"
+                                  ? "Flow State"
+                                  : entry.kind === "social"
+                                    ? "Social"
+                                    : entry.kind === "pattern"
+                                      ? "Pattern Learned"
+                                      : entry.kind === "override"
+                                        ? entry.patternTension
+                                          ? "Upbringing Override"
+                                          : "Override"
+                                        : entry.kind === "event"
+                                          ? "Event"
+                                          : "Rational"}
                             </span>
                             {entry.patternTension && (
                               <span className="rounded bg-amber-500/15 px-1 py-0.2 text-[8px] font-semibold uppercase text-amber-300">
@@ -592,12 +829,13 @@ export function MindInspector({
                             {formatSimTime(entry.timestamp)}
                           </span>
                         </div>
-                        <p className="mt-0.5 leading-snug text-[11px] text-zinc-200">
+                        <p className="mt-0.5 leading-snug text-[10.5px] text-zinc-200">
                           {entry.summary}
                         </p>
                         {(entry.patternTension || entry.override) &&
-                          entry.kind !== "pattern" && (
-                            <div className="mt-1 space-y-0.5 border-t border-zinc-800/70 pt-1 text-[9.5px] leading-tight">
+                          entry.kind !== "pattern" &&
+                          entry.kind !== "passion" && (
+                            <div className="mt-1 space-y-0.5 border-t border-zinc-800/70 pt-1 text-[9px] leading-tight">
                               <p className="text-emerald-300/85">
                                 <span className="font-mono font-semibold uppercase">
                                   R:
@@ -606,7 +844,7 @@ export function MindInspector({
                               </p>
                               <p className="text-amber-300/85">
                                 <span className="font-mono font-semibold uppercase">
-                                  I ({IMPRINT_PROFILES[entry.imprint].shortLabel}):
+                                  I ({UPBRINGING_PROFILES[entry.upbringing].shortLabel}):
                                 </span>{" "}
                                 {entry.impulseReason}
                               </p>
@@ -623,27 +861,29 @@ export function MindInspector({
           {activeTab === "tune" && (
             <div className="flex min-h-0 flex-1 flex-col justify-between gap-2 overflow-y-auto pr-0.5">
               <div className="space-y-2">
-                {/* Early Imprint (Core Conditioning) Selector */}
+                {/* Formative Upbringing Selector for Selected Entity */}
                 <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
                   <div className="flex items-baseline justify-between gap-2">
                     <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
-                      Early Imprint
+                      {entity.name} Upbringing
                     </span>
                     <span className="font-mono text-[9px] text-zinc-500">
-                      Core Conditioning
+                      WP {upbringingSpec.baselineWillpower} · Stress ×
+                      {upbringingSpec.stressSensitivity.toFixed(2)} · Rest ×
+                      {upbringingSpec.comfortBias.toFixed(2)}
                     </span>
                   </div>
 
                   <div className="mt-2 grid grid-cols-2 gap-1.5">
-                    {IMPRINT_ORDER.map((id) => {
-                      const spec = IMPRINT_PROFILES[id];
-                      const accent = IMPRINT_ACCENTS[id];
-                      const selected = imprint === id;
+                    {UPBRINGING_ORDER.map((id) => {
+                      const spec = UPBRINGING_PROFILES[id];
+                      const accent = UPBRINGING_ACCENTS[id];
+                      const selected = upbringing === id;
                       return (
                         <button
                           key={id}
                           type="button"
-                          onClick={() => onImprintChange(id)}
+                          onClick={() => onUpbringingChange(entity.id, id)}
                           aria-pressed={selected}
                           className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-left text-[11px] font-medium transition-colors ${
                             selected
@@ -662,9 +902,9 @@ export function MindInspector({
 
                   <p className="mt-2 text-[10px] leading-snug text-zinc-400">
                     <strong className="text-zinc-200">
-                      {imprintSpec.tagline}:
+                      {upbringingSpec.tagline}:
                     </strong>{" "}
-                    {imprintSpec.description}
+                    {upbringingSpec.description}
                   </p>
                 </div>
 
@@ -675,7 +915,7 @@ export function MindInspector({
                   max={2.0}
                   step={0.05}
                   accentClass="accent-fuchsia-400"
-                  description="Scales emotional craving strength, allure pull, and cue-induced overrides."
+                  description="Scales emotional craving strength, frustration relapse, and allure pull."
                   onChange={(impulsivity) => onTuningChange({ impulsivity })}
                 />
                 <TuningSlider
@@ -685,7 +925,7 @@ export function MindInspector({
                   max={2.0}
                   step={0.05}
                   accentClass="accent-emerald-400"
-                  description="Weights how strongly the Rational Mind prioritizes recharging and rest."
+                  description="Weights global rest priority alongside each entity's upbringing comfort bias."
                   onChange={(comfortBias) => onTuningChange({ comfortBias })}
                 />
                 <TuningSlider
@@ -695,59 +935,78 @@ export function MindInspector({
                   max={2.0}
                   step={0.05}
                   accentClass="accent-violet-400"
-                  description="Controls how fast comfort-zone boredom rises, drains willpower, and sparks restlessness."
+                  description="Controls how fast comfort-zone boredom rises, erodes willpower, and spurs restlessness."
                   onChange={(boredomSensitivity) =>
                     onTuningChange({ boredomSensitivity })
                   }
                 />
               </div>
 
-              <button
-                type="button"
-                onClick={onResetTuning}
-                className="w-full shrink-0 rounded-md border border-zinc-800 bg-zinc-950/70 py-1.5 font-mono text-[11px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200"
-              >
-                Reset Sliders to 1.00x
-              </button>
+              <div className="flex shrink-0 gap-1.5">
+                <button
+                  type="button"
+                  onClick={onResetTuning}
+                  className="flex-1 rounded-md border border-zinc-800 bg-zinc-950/70 py-1.5 font-mono text-[11px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200"
+                >
+                  Reset Sliders
+                </button>
+                {entities.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveEntity(entity.id)}
+                    className="rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 font-mono text-[11px] text-rose-300 transition-colors hover:border-rose-500/55 hover:bg-rose-500/15"
+                  >
+                    Remove {entity.name}
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
           {activeTab === "guide" && (
-            <div className="space-y-2 overflow-y-auto pr-0.5 text-xs leading-relaxed text-zinc-300">
+            <div className="space-y-2 overflow-y-auto pr-0.5 text-[11.5px] leading-relaxed text-zinc-300">
+              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
+                <strong className="text-emerald-300">
+                  1. Formative Upbringings &amp; Social Dynamics:
+                </strong>{" "}
+                Spawn up to 4 entities and click any entity on the canvas to
+                inspect it. <span className="text-emerald-200">Secure</span>{" "}
+                peers co-regulate nearby stress;{" "}
+                <span className="text-sky-200">Avoidant</span> peers gain stress
+                when crowded and drift away;{" "}
+                <span className="text-amber-200">Chaotic</span> peers are drawn
+                toward high-stress peers;{" "}
+                <span className="text-rose-200">Strict</span> peers bring high
+                willpower grit alongside higher stress sensitivity.
+              </p>
+              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
+                <strong className="text-cyan-300">
+                  2. Curiosity &amp; Habituation:
+                </strong>{" "}
+                Curiosity rises when idle and drops as entities habituate to
+                nearby nodes and peers, nudging exploration of novel Domain
+                Nodes (<span className="text-orange-300">Art</span>,{" "}
+                <span className="text-sky-300">Science</span>,{" "}
+                <span className="text-violet-300">Rhythm</span>).
+              </p>
+              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
+                <strong className="text-teal-300">
+                  3. Learning Curve vs. Flow State:
+                </strong>{" "}
+                At low skill (&lt;20), practice creates mild frustration stress
+                that tempts low-willpower minds to quit and relapse into Cheap
+                Dopamine. Reaching <span className="text-teal-200">35+</span>{" "}
+                unlocks Flow State (clean dopamine, zero tolerance, falling
+                stress), and <span className="text-amber-200">60+</span>{" "}
+                crystallizes a Core Passion with signature canvas expression.
+              </p>
               <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
                 <strong className="text-amber-300">
-                  1. Early Imprints (Conditioning):
+                  4. Masked Triggers &amp; Hindsight:
                 </strong>{" "}
-                Switch the entity&apos;s imprint in the Tune tab. A{" "}
-                <span className="text-amber-200">Chaos-Bonded</span> mind feels
-                magnetic comfort from chaotic nodes when stressed, while{" "}
-                <span className="text-emerald-200">Secure</span> holds steadier
-                willpower and drops trap attraction fast.
-              </p>
-              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
-                <strong className="text-rose-300">
-                  2. Masked Triggers (Deceptive Allure):
-                </strong>{" "}
-                Familiar / Chaotic nodes emit a warm comfort &amp; curiosity
-                aura on approach, giving brief relief on touch before secretly
-                detonating a delayed stress spike and energy drain.
-              </p>
-              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
-                <strong className="text-sky-300">
-                  3. Hindsight Pattern Learning:
-                </strong>{" "}
-                After 2+ painful contacts with a node, the Rational Mind flags
-                it as a known trap (&ldquo;Learned pattern: high stress
-                cost&rdquo;), creating visible Rational-vs-Imprint tension in
-                the decision log.
-              </p>
-              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
-                <strong className="text-fuchsia-300">
-                  4. Tolerance, Boredom &amp; Cue Lure:
-                </strong>{" "}
-                Reward hits build tolerance and withdrawal stress, while
-                lingering well-rested builds boredom that erodes executive
-                control.
+                Familiar nodes emit deceptive allure before triggering a delayed
+                stress spike. After 2 painful hits, Rational flags them as known
+                traps.
               </p>
             </div>
           )}

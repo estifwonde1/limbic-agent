@@ -2,11 +2,14 @@ import type {
   ActiveMind,
   ArbitrationResult,
   Drives,
-  ImprintProfile,
   MindAction,
   MindDecision,
   NodeMemoryEntry,
+  NodeType,
+  PassionDomain,
+  SkillSet,
   TuningParams,
+  UpbringingArchetype,
   Vec2,
   WorldNode,
 } from "./types";
@@ -17,14 +20,65 @@ export const DEFAULT_TUNING: TuningParams = {
   boredomSensitivity: 1.0,
 };
 
-export const DEFAULT_IMPRINT: ImprintProfile = "chaos-bonded";
+export const DEFAULT_UPBRINGING: UpbringingArchetype = "chaotic";
 
-export interface ImprintProfileSpec {
-  id: ImprintProfile;
+export const PASSION_DOMAINS: PassionDomain[] = ["art", "science", "rhythm"];
+
+export const SKILL_FRUSTRATION_THRESHOLD = 20;
+export const SKILL_FLOW_THRESHOLD = 35;
+export const SKILL_CORE_PASSION_THRESHOLD = 60;
+
+export const SOCIAL_PROXIMITY_RADIUS = 148;
+export const AVOIDANT_CROWD_RADIUS = 132;
+export const CHAOTIC_STRESS_PEER_THRESHOLD = 42;
+
+export interface DomainSpec {
+  id: PassionDomain;
+  label: string;
+  shortLabel: string;
+  flowLabel: string;
+  color: string;
+}
+
+export const DOMAIN_SPECS: Record<PassionDomain, DomainSpec> = {
+  art: {
+    id: "art",
+    label: "Art",
+    shortLabel: "Art",
+    flowLabel: "Creative Flow",
+    color: "#fb923c",
+  },
+  science: {
+    id: "science",
+    label: "Science",
+    shortLabel: "Sci",
+    flowLabel: "Analytical Flow",
+    color: "#38bdf8",
+  },
+  rhythm: {
+    id: "rhythm",
+    label: "Rhythm",
+    shortLabel: "Rhy",
+    flowLabel: "Harmonic Flow",
+    color: "#a78bfa",
+  },
+};
+
+export interface UpbringingSpec {
+  id: UpbringingArchetype;
   label: string;
   shortLabel: string;
   tagline: string;
   description: string;
+  socialTrait: string;
+  /** Baseline willpower reserve [0..100] */
+  baselineWillpower: number;
+  /** Multiplier applied to incoming stress gains */
+  stressSensitivity: number;
+  /** Baseline entity comfort/rest preference multiplier */
+  comfortBias: number;
+  /** Base hidden initial affinities before individual spark variance */
+  baseAffinities: SkillSet;
   /** Weight applied to a chaotic node's perceivedComfort aura */
   chaoticComfortWeight: number;
   /** Weight applied to a chaotic node's curiosityPull aura */
@@ -33,83 +87,122 @@ export interface ImprintProfileSpec {
   stressFamiliarityAmplifier: number;
   /** Remaining allure multiplier after Rational flags a chaotic node as a known trap */
   trapMemoryDiscount: number;
-  /** Scaling applied to High-Dopamine Reward craving & cue salience */
+  /** Scaling applied to Cheap Dopamine Reward craving & cue salience */
   rewardCravingScale: number;
   /** Baseline executive willpower stability modifier */
   willpowerStability: number;
   /** Scaling applied to boredom/restlessness buildup in comfort zones */
   comfortRestlessnessScale: number;
+  /** Persistence through low-skill (<20) frustration before quitting */
+  frustrationPersistence: number;
 }
 
-export const IMPRINT_PROFILES: Record<ImprintProfile, ImprintProfileSpec> = {
-  "chaos-bonded": {
-    id: "chaos-bonded",
-    label: "Chaos-Bonded",
-    shortLabel: "Chaos-Bonded",
-    tagline: "Turbulence feels like home under stress",
+export const UPBRINGING_PROFILES: Record<UpbringingArchetype, UpbringingSpec> = {
+  secure: {
+    id: "secure",
+    label: "Secure",
+    shortLabel: "Secure",
+    tagline: "Grounded regulation & co-regulating presence",
     description:
-      "Impulse Mind perceives Familiar / Chaotic nodes as magnetically comforting when stressed—pulling back toward them even after Rational flags them as traps.",
+      "High willpower stability, low stress sensitivity, and steady patience through early learning curves. Lowers nearby peers' stress.",
+    socialTrait: "Co-regulates nearby peers (-stress)",
+    baselineWillpower: 78,
+    stressSensitivity: 0.72,
+    comfortBias: 1.05,
+    baseAffinities: { art: 1.02, science: 1.02, rhythm: 1.06 },
+    chaoticComfortWeight: 0.34,
+    chaoticCuriosityWeight: 0.78,
+    stressFamiliarityAmplifier: 0.05,
+    trapMemoryDiscount: 0.18,
+    rewardCravingScale: 0.64,
+    willpowerStability: 14,
+    comfortRestlessnessScale: 0.85,
+    frustrationPersistence: 1.18,
+  },
+  chaotic: {
+    id: "chaotic",
+    label: "Chaotic",
+    shortLabel: "Chaotic",
+    tagline: "Turbulence feels familiar; low frustration buffer",
+    description:
+      "Lower baseline willpower and heightened stress sensitivity. Drawn to familiar traps and high-stress peers; easily tempted to relapse during early skill frustration.",
+    socialTrait: "Drawn toward high-stress peers",
+    baselineWillpower: 52,
+    stressSensitivity: 1.38,
+    comfortBias: 0.78,
+    baseAffinities: { art: 1.18, science: 0.86, rhythm: 1.14 },
     chaoticComfortWeight: 1.5,
-    chaoticCuriosityWeight: 0.92,
+    chaoticCuriosityWeight: 1.0,
     stressFamiliarityAmplifier: 1.25,
     trapMemoryDiscount: 0.84,
-    rewardCravingScale: 0.86,
-    willpowerStability: -3,
-    comfortRestlessnessScale: 1.22,
-  },
-  "approval-seeker": {
-    id: "approval-seeker",
-    label: "Approval-Seeker",
-    shortLabel: "Approval-Seeker",
-    tagline: "Hyper-reactive to external allure & cues",
-    description:
-      "Amplifies cue temptation toward Reward nodes and strong curiosity pull toward alluring Familiar / Chaotic auras for validation.",
-    chaoticComfortWeight: 1.05,
-    chaoticCuriosityWeight: 1.55,
-    stressFamiliarityAmplifier: 0.45,
-    trapMemoryDiscount: 0.62,
-    rewardCravingScale: 1.18,
-    willpowerStability: -2,
-    comfortRestlessnessScale: 1.08,
+    rewardCravingScale: 1.14,
+    willpowerStability: -6,
+    comfortRestlessnessScale: 1.24,
+    frustrationPersistence: 0.65,
   },
   avoidant: {
     id: "avoidant",
     label: "Avoidant",
     shortLabel: "Avoidant",
-    tagline: "Pulls away from prolonged closeness & pain",
+    tagline: "Self-reliant; gains stress when crowded",
     description:
-      "Grows restless quickly in Recharge zones and recoils sharply from flagged traps, preferring distance or brief solitary dopamine hits.",
-    chaoticComfortWeight: 0.52,
-    chaoticCuriosityWeight: 1.05,
+      "Low comfort bias and fast trap recoil. Gains stress in crowds and drifts away to pursue solitary exploration or independent mastery.",
+    socialTrait: "Gains stress when crowded & drifts away",
+    baselineWillpower: 68,
+    stressSensitivity: 1.12,
+    comfortBias: 0.68,
+    baseAffinities: { art: 1.06, science: 1.18, rhythm: 0.88 },
+    chaoticComfortWeight: 0.5,
+    chaoticCuriosityWeight: 0.96,
     stressFamiliarityAmplifier: 0.1,
-    trapMemoryDiscount: 0.25,
+    trapMemoryDiscount: 0.24,
     rewardCravingScale: 0.9,
-    willpowerStability: 6,
+    willpowerStability: 5,
     comfortRestlessnessScale: 1.45,
+    frustrationPersistence: 0.9,
   },
-  secure: {
-    id: "secure",
-    label: "Secure",
-    shortLabel: "Secure",
-    tagline: "Grounded regulation & fast hindsight learning",
+  strict: {
+    id: "strict",
+    label: "Strict",
+    shortLabel: "Strict",
+    tagline: "High discipline & pressure-driven mastery",
     description:
-      "Higher willpower stability and minimal allure distortion—once Rational flags a node as a trap, Impulse attraction fades rapidly.",
-    chaoticComfortWeight: 0.35,
-    chaoticCuriosityWeight: 0.85,
-    stressFamiliarityAmplifier: 0.05,
-    trapMemoryDiscount: 0.18,
-    rewardCravingScale: 0.62,
-    willpowerStability: 16,
-    comfortRestlessnessScale: 0.85,
+      "Very high willpower and grit through early skill frustration, paired with elevated perfectionism stress sensitivity and reluctance to rest.",
+    socialTrait: "Composed structure; tense near chaos",
+    baselineWillpower: 84,
+    stressSensitivity: 1.28,
+    comfortBias: 0.74,
+    baseAffinities: { art: 0.88, science: 1.2, rhythm: 1.14 },
+    chaoticComfortWeight: 0.44,
+    chaoticCuriosityWeight: 0.84,
+    stressFamiliarityAmplifier: 0.16,
+    trapMemoryDiscount: 0.3,
+    rewardCravingScale: 0.86,
+    willpowerStability: 12,
+    comfortRestlessnessScale: 1.16,
+    frustrationPersistence: 1.38,
   },
 };
 
-export const IMPRINT_ORDER: ImprintProfile[] = [
-  "chaos-bonded",
-  "approval-seeker",
-  "avoidant",
+export const UPBRINGING_ORDER: UpbringingArchetype[] = [
   "secure",
+  "chaotic",
+  "avoidant",
+  "strict",
 ];
+
+export interface PeerSnapshot {
+  id: string;
+  name: string;
+  position: Vec2;
+  stress: number;
+  upbringing: UpbringingArchetype;
+  inFlowState: boolean;
+}
+
+export function isPassionDomain(type: NodeType): type is PassionDomain {
+  return type === "art" || type === "science" || type === "rhythm";
+}
 
 export function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;
@@ -127,6 +220,57 @@ export function normalize(v: Vec2): Vec2 {
   const mag = Math.hypot(v.x, v.y);
   if (mag < 1e-6) return { x: 0, y: 0 };
   return { x: v.x / mag, y: v.y / mag };
+}
+
+/**
+ * Creates hidden initial domain affinities seeded from the upbringing archetype
+ * plus subtle individual variance so each entity can develop a distinct passion.
+ */
+export function generateHiddenAffinities(
+  upbringing: UpbringingArchetype,
+  random: () => number = Math.random
+): SkillSet {
+  const base = UPBRINGING_PROFILES[upbringing].baseAffinities;
+  const sparkDomain =
+    PASSION_DOMAINS[Math.floor(random() * PASSION_DOMAINS.length)];
+
+  const jitter = () => (random() - 0.5) * 0.28;
+  return {
+    art: clamp(
+      base.art + jitter() + (sparkDomain === "art" ? 0.18 : 0),
+      0.7,
+      1.5
+    ),
+    science: clamp(
+      base.science + jitter() + (sparkDomain === "science" ? 0.18 : 0),
+      0.7,
+      1.5
+    ),
+    rhythm: clamp(
+      base.rhythm + jitter() + (sparkDomain === "rhythm" ? 0.18 : 0),
+      0.7,
+      1.5
+    ),
+  };
+}
+
+export function getDominantPassion(
+  skills: SkillSet,
+  minThreshold = 20
+): PassionDomain | null {
+  let best: PassionDomain | null = null;
+  let bestVal = minThreshold - 0.001;
+  for (const domain of PASSION_DOMAINS) {
+    if (skills[domain] > bestVal) {
+      bestVal = skills[domain];
+      best = domain;
+    }
+  }
+  return best;
+}
+
+export function getCorePassion(skills: SkillSet): PassionDomain | null {
+  return getDominantPassion(skills, SKILL_CORE_PASSION_THRESHOLD);
 }
 
 /**
@@ -150,13 +294,19 @@ export function computeExpectedDopamine(tolerance: number): number {
  * Steep Rest Curve:
  * - High Comfort/Rest utility (78..98) when energy < 35.
  * - Steep nonlinear drop-off between 35 and 75.
- * - Drops near zero when energy > 75 so a well-rested entity feels restless instead of hiding.
+ * - Drops near zero when energy > 75 so a well-rested entity explores instead of camping.
  */
 export function computeRestUtility(
   drives: Drives,
-  tuning: TuningParams = DEFAULT_TUNING
+  tuning: TuningParams = DEFAULT_TUNING,
+  entityComfortBias = 1.0
 ): number {
   const energy = clamp(drives.energy, 0, 100);
+  const effectiveComfortBias = clamp(
+    tuning.comfortBias * entityComfortBias,
+    0.2,
+    2.4
+  );
 
   let energyRestCurve: number;
   if (energy < 35) {
@@ -172,7 +322,7 @@ export function computeRestUtility(
     energy > 75 ? clamp(1 - (energy - 75) / 14, 0.05, 1) : 1;
 
   const stressNeed =
-    drives.stress > 40 ? (drives.stress - 32) * 0.85 * wellRestedDamp : 0;
+    drives.stress > 42 ? (drives.stress - 34) * 0.82 * wellRestedDamp : 0;
   const toleranceNeed =
     drives.tolerance > 36 ? (drives.tolerance - 28) * 0.62 * wellRestedDamp : 0;
   const willpowerNeed =
@@ -186,13 +336,17 @@ export function computeRestUtility(
     drives.boredom > 38
       ? (drives.boredom - 38) * 0.48 * tuning.boredomSensitivity * boredomFactor
       : 0;
+  const curiosityPenalty =
+    energy > 50 && drives.curiosity > 55
+      ? (drives.curiosity - 55) * 0.28
+      : 0;
 
   const biasedNeed =
     energy > 75
-      ? baseNeed * (0.45 + 0.55 * tuning.comfortBias)
-      : baseNeed * tuning.comfortBias;
+      ? baseNeed * (0.45 + 0.55 * effectiveComfortBias)
+      : baseNeed * effectiveComfortBias;
 
-  return clamp(biasedNeed - boredomPenalty, 0, 98);
+  return clamp(biasedNeed - boredomPenalty - curiosityPenalty, 0, 98);
 }
 
 export interface CueTemptation {
@@ -203,13 +357,13 @@ export interface CueTemptation {
 
 /**
  * Cue-Induced Temptation:
- * When a High-Dopamine Reward Node is within close proximity, sharply multiplies
+ * When a Cheap Dopamine Reward Node is within close proximity, sharply multiplies
  * the Emotional Impulse score so immediate visibility triggers strong craving.
  */
 export function computeCueTemptation(
   entityPos: Vec2,
   rewardNode: WorldNode,
-  imprint: ImprintProfile = DEFAULT_IMPRINT
+  upbringing: UpbringingArchetype = DEFAULT_UPBRINGING
 ): CueTemptation {
   const cueRange = Math.max(rewardNode.influenceRadius * 1.45, 175);
   const d = distance(entityPos, rewardNode.position);
@@ -220,13 +374,19 @@ export function computeCueTemptation(
 
   const proximity = clamp(1 - d / cueRange, 0, 1);
   const chargeFactor = 0.65 + 0.35 * rewardNode.intensity;
-  const imprintCueBoost =
-    imprint === "approval-seeker" ? 1.2 : imprint === "secure" ? 0.82 : 1.0;
+  const upbringingCueBoost =
+    upbringing === "chaotic"
+      ? 1.18
+      : upbringing === "secure"
+        ? 0.8
+        : upbringing === "strict"
+          ? 0.9
+          : 1.0;
   const multiplier = clamp(
     1 +
       (0.65 * proximity + 1.2 * proximity * proximity) *
         chargeFactor *
-        imprintCueBoost,
+        upbringingCueBoost,
     1,
     2.5
   );
@@ -248,28 +408,24 @@ export interface ChaoticAllureEvaluation {
   insideNode: boolean;
 }
 
-/**
- * Computes how strongly the Emotional Impulse Mind is attracted to a
- * Familiar / Chaotic Node based on its allure aura (perceivedComfort & curiosityPull),
- * current stress/boredom state, and the entity's Early Imprint profile.
- */
 export function evaluateChaoticAllure(
   entityPos: Vec2,
   node: WorldNode,
   drives: Drives,
-  imprint: ImprintProfile,
+  upbringing: UpbringingArchetype,
   nodeMemory: Record<string, NodeMemoryEntry>,
+  habituation: Record<string, number>,
   tuning: TuningParams
 ): ChaoticAllureEvaluation {
-  const profile = IMPRINT_PROFILES[imprint];
+  const profile = UPBRINGING_PROFILES[upbringing];
   const d = distance(entityPos, node.position);
   const allureRange = Math.max(node.influenceRadius * 2.1, 260);
   const proximity = clamp(1 - d / allureRange, 0, 1);
   const memory = nodeMemory[node.id];
   const isFlaggedTrap = Boolean(memory?.flaggedAsTrap);
   const painfulContacts = memory?.painfulContacts ?? 0;
+  const novelty = clamp(1 - (habituation[node.id] ?? 0) * 0.5, 0.45, 1);
 
-  // Perceived comfort surges under stress for chaos-bonded conditioning
   const stressNorm = drives.stress / 100;
   const boredomNorm = drives.boredom / 100;
 
@@ -281,59 +437,53 @@ export function evaluateChaoticAllure(
   const curiosityComponent =
     node.curiosityPull *
     profile.chaoticCuriosityWeight *
-    (1 + boredomNorm * 0.65) *
+    (1 + boredomNorm * 0.55 + (drives.curiosity / 100) * 0.25) *
+    novelty *
     (isFlaggedTrap ? 0.45 : 1.0);
 
-  // Proximity sharply heightens allure; chaos-bonded also feels distant magnetic pull when stressed
   const ambientReach =
-    imprint === "chaos-bonded"
+    upbringing === "chaotic"
       ? 0.46 + 0.34 * stressNorm
-      : imprint === "approval-seeker"
-        ? 0.36
+      : upbringing === "strict"
+        ? 0.26
         : 0.22;
   const spatialFactor = clamp(ambientReach + proximity * 0.95, 0.18, 1.38);
 
-  // Brief post-contact refractory dip while cooldown ticks so entity pulls back
-  // as the delayed spike hits before potentially relapsing once allure recharges
   const cooldownFactor = node.cooldown > 0 ? 0.2 : 1.0;
-
-  // Severe exhaustion dampens allure slightly so Rational can sometimes pull entity to Recharge
   const exhaustionDamp = drives.energy < 22 ? 0.62 : 1.0;
 
-  // After Rational flags the node as a trap, Secure & Avoidant lose attraction fast,
-  // while Chaos-Bonded still feels familiarity pull (especially under stress!)
   let memoryFactor = 1.0;
   if (isFlaggedTrap) {
     memoryFactor =
-      imprint === "chaos-bonded"
+      upbringing === "chaotic"
         ? clamp(profile.trapMemoryDiscount + stressNorm * 0.18, 0.7, 1.06)
         : profile.trapMemoryDiscount;
-  } else if (painfulContacts === 1 && (imprint === "secure" || imprint === "avoidant")) {
-    memoryFactor = 0.78;
+  } else if (
+    painfulContacts === 1 &&
+    (upbringing === "secure" || upbringing === "avoidant")
+  ) {
+    memoryFactor = 0.76;
   }
 
   const rawPull =
-    (comfortComponent * 26 + curiosityComponent * 24) *
+    (comfortComponent * 26 + curiosityComponent * 22) *
     spatialFactor *
     memoryFactor *
     cooldownFactor *
     exhaustionDamp *
     (0.65 + 0.35 * node.intensity);
 
-  // Stress + boredom agitation adds urgency to seek perceived comfort (when node is active)
   const stressDrive =
     node.cooldown > 0
       ? 0
-      : imprint === "chaos-bonded"
+      : upbringing === "chaotic"
         ? drives.stress * 0.3
-        : imprint === "approval-seeker"
-          ? drives.stress * 0.12
-          : 0;
+        : 0;
   const boredomDrive =
     node.cooldown > 0
       ? 0
-      : drives.boredom > 30
-        ? (drives.boredom - 30) * 0.2 * tuning.boredomSensitivity
+      : drives.boredom > 32
+        ? (drives.boredom - 32) * 0.18 * tuning.boredomSensitivity
         : 0;
 
   const urgeScore = clamp(
@@ -368,10 +518,10 @@ export function evaluateNeuroState(
   entityPos: Vec2,
   nodes: WorldNode[],
   timeSinceLastReward: number,
-  imprint: ImprintProfile = DEFAULT_IMPRINT,
+  upbringing: UpbringingArchetype = DEFAULT_UPBRINGING,
   tuning: TuningParams = DEFAULT_TUNING
 ): NeuroState {
-  const profile = IMPRINT_PROFILES[imprint];
+  const profile = UPBRINGING_PROFILES[upbringing];
   const dopamineEfficiency = computeDopamineEfficiency(drives.tolerance);
   const expectedDopamine = computeExpectedDopamine(drives.tolerance);
   const dopamineDeficit = clamp(expectedDopamine - drives.dopamine, 0, 100);
@@ -385,7 +535,7 @@ export function evaluateNeuroState(
     ? ((drives.tolerance - 12) / 88) * (0.55 + dopamineDeficit / 45) * 6.2
     : 0;
 
-  // Ambient cue reactivity from nearby High-Dopamine Reward Nodes
+  // Ambient cue reactivity from nearby Cheap Dopamine Reward Nodes
   let cueSalience = 0;
   for (const node of nodes) {
     if (node.type !== "reward") continue;
@@ -411,10 +561,10 @@ export function evaluateNeuroState(
     (withdrawalActive ? 12 : 0);
   const cravingLevel = clamp(cravingRaw, 0, 100);
 
-  // Cognitive load, ego depletion, boredom erosion & imprint stability
+  // Cognitive load, ego depletion, boredom erosion & upbringing stability
   const energyFactor = 0.42 + 0.58 * (drives.energy / 100);
   const stressPenalty =
-    drives.stress * (imprint === "secure" ? 0.24 : 0.33);
+    drives.stress * (upbringing === "secure" ? 0.22 : 0.32);
   const withdrawalPenalty = withdrawalActive ? drives.tolerance * 0.12 : 0;
   const boredomPenalty =
     drives.boredom > 45
@@ -517,24 +667,199 @@ function computeTrapEscapeTarget(
   return { target, nearestDist, activeTrap };
 }
 
+function computeCrowdDriftTarget(
+  entityPos: Vec2,
+  peers: PeerSnapshot[],
+  worldWidth: number,
+  worldHeight: number
+): { target: Vec2; crowdCount: number; nearestDist: number } {
+  let repelX = 0;
+  let repelY = 0;
+  let crowdCount = 0;
+  let nearestDist = Infinity;
+
+  for (const peer of peers) {
+    const d = distance(entityPos, peer.position);
+    if (d < AVOIDANT_CROWD_RADIUS) {
+      crowdCount += 1;
+      if (d < nearestDist) nearestDist = d;
+      const dir = normalize({
+        x: entityPos.x - peer.position.x,
+        y: entityPos.y - peer.position.y,
+      });
+      const weight = 1 - d / AVOIDANT_CROWD_RADIUS;
+      repelX += (dir.x === 0 && dir.y === 0 ? 1 : dir.x) * (0.4 + weight);
+      repelY += (dir.x === 0 && dir.y === 0 ? 0 : dir.y) * (0.4 + weight);
+    }
+  }
+
+  const driftDir = normalize({ x: repelX, y: repelY });
+  const pad = 48;
+  return {
+    target: {
+      x: clamp(entityPos.x + driftDir.x * 170, pad, worldWidth - pad),
+      y: clamp(entityPos.y + driftDir.y * 170, pad, worldHeight - pad),
+    },
+    crowdCount,
+    nearestDist,
+  };
+}
+
+interface DomainEvaluation {
+  node: WorldNode;
+  domain: PassionDomain;
+  score: number;
+  inside: boolean;
+  skill: number;
+  novelty: number;
+  isFlow: boolean;
+  isFrustration: boolean;
+  isCorePassion: boolean;
+}
+
+function evaluateBestDomainNode(
+  entityPos: Vec2,
+  drives: Drives,
+  nodes: WorldNode[],
+  knownTraps: WorldNode[],
+  skills: SkillSet,
+  affinities: SkillSet,
+  habituation: Record<string, number>,
+  upbringing: UpbringingArchetype,
+  previousRationalAction: MindAction,
+  previousTargetNodeId: string | null
+): DomainEvaluation | null {
+  const profile = UPBRINGING_PROFILES[upbringing];
+  let best: DomainEvaluation | null = null;
+
+  for (const node of nodes) {
+    if (!isPassionDomain(node.type)) continue;
+    const domain = node.type;
+    const skill = skills[domain];
+    const affinity = affinities[domain];
+    const hab = clamp(habituation[node.id] ?? 0, 0, 1);
+    const d = distance(entityPos, node.position);
+    const inside = d <= node.radius + 14;
+
+    const isFlow = skill >= SKILL_FLOW_THRESHOLD;
+    const isCorePassion = skill >= SKILL_CORE_PASSION_THRESHOLD;
+    const isFrustration = skill < SKILL_FRUSTRATION_THRESHOLD;
+
+    // Habituation dampens novelty at low skill, but Flow & Core Passion sustain intrinsic pull
+    const noveltyFloor = isCorePassion ? 0.9 : isFlow ? 0.78 : 0.2;
+    const novelty = clamp(1 - hab * (1 - noveltyFloor), noveltyFloor, 1);
+
+    // Distance factor
+    const distFactor = clamp(1 - d / 920, 0.45, 1.08);
+
+    // Trap hazard check so Rational avoids domain nodes sitting inside a known trap aura
+    let trapPenalty = 0;
+    for (const trap of knownTraps) {
+      const ds = distance(node.position, trap.position);
+      if (ds < trap.influenceRadius * 1.25) {
+        trapPenalty += (1 - ds / (trap.influenceRadius * 1.25)) * 26;
+      }
+    }
+
+    // Curiosity + affinity spark exploration of Domain Nodes
+    const curiosityPull =
+      (drives.curiosity * 0.58 + drives.boredom * 0.16) *
+      novelty *
+      affinity;
+
+    // Mastery progression curve:
+    // - < 20: frustration stress can deter low-persistence minds when stressed
+    // - 20..34: emerging competence pulls them back
+    // - >= 35: Flow State provides clean dopamine & stress relief (strong rational priority!)
+    // - >= 60: Core Passion crystallizes into a deep intrinsic anchor
+    let masteryPull = 0;
+    if (isCorePassion) {
+      masteryPull = 34 + (skill - 60) * 0.25 + (drives.stress > 30 ? 12 : 0);
+    } else if (isFlow) {
+      masteryPull = 24 + (skill - 35) * 0.36 + (drives.stress > 35 ? 10 : 0);
+    } else if (!isFrustration) {
+      masteryPull = 12 + (skill - 20) * 0.55;
+    } else {
+      // Low-skill frustration zone (< 20): stress & low willpower reduce Rational grit
+      const frustrationResistance =
+        (drives.stress * 0.26 + Math.max(0, 50 - drives.willpower) * 0.22) /
+        profile.frustrationPersistence;
+      const gritBonus = upbringing === "strict" ? 10 : 4;
+      masteryPull = gritBonus - frustrationResistance;
+    }
+
+    // Engagement hysteresis when already practicing this node and not exhausted
+    const practiceHysteresis =
+      previousRationalAction === "practice_domain" &&
+      previousTargetNodeId === node.id &&
+      inside &&
+      drives.energy > 30
+        ? isFlow
+          ? 14
+          : 7
+        : 0;
+
+    // Severe fatigue damps domain practice so Recharge wins
+    const energyScale =
+      drives.energy < 24
+        ? 0.25
+        : drives.energy < 38
+          ? 0.65
+          : 1.0;
+
+    const rawScore =
+      (curiosityPull + masteryPull + practiceHysteresis - trapPenalty) *
+      distFactor *
+      energyScale;
+
+    const score = clamp(rawScore, 0, 92);
+
+    if (!best || score > best.score) {
+      best = {
+        node,
+        domain,
+        score,
+        inside,
+        skill,
+        novelty,
+        isFlow,
+        isFrustration,
+        isCorePassion,
+      };
+    }
+  }
+
+  return best;
+}
+
 /**
  * Layer 1: Rational Mind
- * Uses the steep rest curve, tracks Hindsight Pattern Recognition (avoiding only
- * nodes flagged as known traps after 2+ painful contacts), and refuses comfort-zone
- * camping when well-rested or bored.
+ * Evaluates Hindsight Trap Avoidance, Steep Rest Curve, Curiosity & Domain Mastery
+ * (including Flow State & Core Passions), and sustainable exploration.
  */
 export function evaluateRationalMind(
   entityPos: Vec2,
   drives: Drives,
   nodes: WorldNode[],
   nodeMemory: Record<string, NodeMemoryEntry>,
+  skills: SkillSet,
+  affinities: SkillSet,
+  habituation: Record<string, number>,
+  upbringing: UpbringingArchetype,
+  entityComfortBias: number,
   wanderTarget: Vec2,
   worldWidth: number,
   worldHeight: number,
   previousRationalAction: MindAction,
+  previousTargetNodeId: string | null,
   tuning: TuningParams = DEFAULT_TUNING
-): { decision: MindDecision; restUtility: number } {
-  // Rational Mind only avoids nodes it has learned (2+ painful contacts) are traps
+): {
+  decision: MindDecision;
+  restUtility: number;
+  flowActive: boolean;
+  flowDomain: PassionDomain | null;
+  frustrationActive: boolean;
+} {
   const knownTraps = nodes.filter(
     (n) => nodeMemory[n.id]?.flaggedAsTrap === true
   );
@@ -545,7 +870,7 @@ export function evaluateRationalMind(
     worldHeight
   );
 
-  // 1. Learned Trap Avoidance: inside a known trap's influence zone
+  // 1. Learned Trap Avoidance
   const inKnownTrapZone =
     escape.activeTrap !== null &&
     escape.nearestDist < escape.activeTrap.influenceRadius * 1.12;
@@ -554,8 +879,8 @@ export function evaluateRationalMind(
     ? clamp(64 + drives.stress * 0.36, 0, 100)
     : 0;
 
-  // 2. Steep Comfort/Rest utility evaluation
-  const restUtility = computeRestUtility(drives, tuning);
+  // 2. Steep Comfort/Rest utility
+  const restUtility = computeRestUtility(drives, tuning, entityComfortBias);
   const bestRecharge = findBestNode(
     entityPos,
     nodes,
@@ -570,13 +895,13 @@ export function evaluateRationalMind(
     const insideRecharge = distToRecharge <= bestRecharge.radius + 10;
 
     const restHysteresis =
-      previousRationalAction === "rest" && insideRecharge && drives.energy < 72
+      previousRationalAction === "rest" && insideRecharge && drives.energy < 70
         ? 8
         : 0;
 
     const effectiveRestScore = clamp(restUtility + restHysteresis, 0, 98);
 
-    if (effectiveRestScore >= 16) {
+    if (effectiveRestScore >= 18) {
       let reason: string;
       if (drives.energy < 35) {
         reason = `Energy critical (${Math.round(drives.energy)}%). Steep rest priority at ${bestRecharge.label}.`;
@@ -600,7 +925,51 @@ export function evaluateRationalMind(
     }
   }
 
-  // 3. Controlled, sustainable reward when rested, calm, low tolerance, and seeking stimulation
+  // 3. Curiosity, Domain Practice, Flow State & Emergent Passion
+  const bestDomain = evaluateBestDomainNode(
+    entityPos,
+    drives,
+    nodes,
+    knownTraps,
+    skills,
+    affinities,
+    habituation,
+    upbringing,
+    previousRationalAction,
+    previousTargetNodeId
+  );
+
+  let domainDecision: MindDecision | null = null;
+  if (bestDomain && bestDomain.score >= 22) {
+    const spec = DOMAIN_SPECS[bestDomain.domain];
+    let reason: string;
+    if (bestDomain.inside && bestDomain.isCorePassion) {
+      reason = `Core Passion (${spec.label} ${Math.round(bestDomain.skill)}%) — deep ${spec.flowLabel} with clean dopamine.`;
+    } else if (bestDomain.inside && bestDomain.isFlow) {
+      reason = `${spec.flowLabel} at ${bestDomain.node.label} (skill ${Math.round(bestDomain.skill)}%) — clean dopamine, lowering stress.`;
+    } else if (bestDomain.inside && bestDomain.isFrustration) {
+      reason = `Practicing ${spec.label} (${Math.round(bestDomain.skill)}% < 20%) — early frustration testing willpower.`;
+    } else if (bestDomain.inside) {
+      reason = `Building ${spec.label} mastery (${Math.round(bestDomain.skill)}%) toward Flow State (35%).`;
+    } else if (bestDomain.isCorePassion) {
+      reason = `Drawn to Core Passion: ${spec.label} (${Math.round(bestDomain.skill)}%) at ${bestDomain.node.label}.`;
+    } else if (bestDomain.isFlow) {
+      reason = `Seeking ${spec.flowLabel} at ${bestDomain.node.label} (skill ${Math.round(bestDomain.skill)}%).`;
+    } else {
+      reason = `Curiosity (${Math.round(drives.curiosity)}%) exploring ${bestDomain.node.label} (${Math.round(bestDomain.novelty * 100)}% novel).`;
+    }
+
+    domainDecision = {
+      action: bestDomain.inside ? "practice_domain" : "seek_domain",
+      targetNodeId: bestDomain.node.id,
+      targetPosition: bestDomain.node.position,
+      targetDomain: bestDomain.domain,
+      score: bestDomain.score,
+      reason,
+    };
+  }
+
+  // 4. Controlled, sustainable reward only when no domain is preferred & tolerance is low
   const bestReward = findBestNode(
     entityPos,
     nodes,
@@ -611,121 +980,133 @@ export function evaluateRationalMind(
   let healthyRewardDecision: MindDecision | null = null;
   if (
     bestReward &&
-    drives.energy >= 62 &&
-    drives.stress <= 34 &&
-    drives.tolerance < 24 &&
-    (drives.dopamine < 46 || drives.boredom > 55)
+    drives.energy >= 64 &&
+    drives.stress <= 32 &&
+    drives.tolerance < 20 &&
+    drives.boredom > 60
   ) {
     const insideReward =
       distance(entityPos, bestReward.position) <= bestReward.radius + 8;
     const rewardScore = clamp(
-      34 + (drives.boredom > 45 ? (drives.boredom - 45) * 0.42 : 0),
-      34,
-      56
+      28 + (drives.boredom - 55) * 0.35,
+      28,
+      44
     );
     healthyRewardDecision = {
       action: insideReward ? "consume_reward" : "seek_reward",
       targetNodeId: bestReward.id,
       targetPosition: bestReward.position,
       score: rewardScore,
-      reason:
-        drives.boredom > 55
-          ? `Well-rested & bored (${Math.round(drives.boredom)}%); controlled stimulation at ${bestReward.label}.`
-          : `Drives balanced; moderate reward at ${bestReward.label} is sustainable.`,
+      reason: `Well-rested & bored (${Math.round(drives.boredom)}%); controlled stimulation at ${bestReward.label}.`,
     };
   }
 
-  // Select highest-priority rational action
+  // Pick highest-priority Rational decision
+  let chosenRational: MindDecision;
+
   if (
     inKnownTrapZone &&
     escape.activeTrap &&
-    trapEscapeScore >= (rechargeDecision?.score ?? 0)
+    trapEscapeScore >= (rechargeDecision?.score ?? 0) &&
+    trapEscapeScore >= (domainDecision?.score ?? 0)
   ) {
     const mem = nodeMemory[escape.activeTrap.id];
     const hits = mem?.painfulContacts ?? 2;
-    return {
-      restUtility,
-      decision: {
-        action: "avoid_trap",
-        targetNodeId: escape.activeTrap.id,
-        targetPosition: escape.target,
-        score: trapEscapeScore,
-        reason: `Learned pattern: high stress cost at ${escape.activeTrap.label} (${hits} painful contacts). Moving away.`,
-      },
+    chosenRational = {
+      action: "avoid_trap",
+      targetNodeId: escape.activeTrap.id,
+      targetPosition: escape.target,
+      score: trapEscapeScore,
+      reason: `Learned pattern: high stress cost at ${escape.activeTrap.label} (${hits} painful contacts). Moving away.`,
     };
-  }
-
-  if (
+  } else if (
+    domainDecision &&
+    domainDecision.score >= (rechargeDecision?.score ?? 0) &&
+    domainDecision.score >= (healthyRewardDecision?.score ?? 0)
+  ) {
+    chosenRational = domainDecision;
+  } else if (
     rechargeDecision &&
     rechargeDecision.score >= (healthyRewardDecision?.score ?? 0)
   ) {
-    return { restUtility, decision: rechargeDecision };
-  }
-
-  if (healthyRewardDecision) {
-    return { restUtility, decision: healthyRewardDecision };
-  }
-
-  if (drives.energy < 38) {
-    return {
-      restUtility,
-      decision: {
-        action: "wander",
-        targetNodeId: null,
-        targetPosition: wanderTarget,
-        score: 48,
-        reason: `Energy low (${Math.round(drives.energy)}%), no Recharge Node. Conserving pace.`,
-      },
+    chosenRational = rechargeDecision;
+  } else if (healthyRewardDecision) {
+    chosenRational = healthyRewardDecision;
+  } else if (drives.energy < 38) {
+    chosenRational = {
+      action: "wander",
+      targetNodeId: null,
+      targetPosition: wanderTarget,
+      score: 48,
+      reason: `Energy low (${Math.round(drives.energy)}%), no Recharge Node. Conserving pace.`,
     };
-  }
-
-  if (drives.energy > 75 || drives.boredom > 45) {
-    const restlessScore = clamp(
-      26 + (drives.boredom - 30) * 0.48 + (drives.energy > 75 ? 8 : 0),
+  } else if (drives.curiosity > 55 || drives.energy > 75 || drives.boredom > 45) {
+    const exploreScore = clamp(
+      26 + Math.max(drives.curiosity - 40, drives.boredom - 30) * 0.44,
       26,
       58
     );
-    return {
-      restUtility,
-      decision: {
-        action: "wander",
-        targetNodeId: null,
-        targetPosition: wanderTarget,
-        score: restlessScore,
-        reason:
-          drives.energy > 75
+    chosenRational = {
+      action: "wander",
+      targetNodeId: null,
+      targetPosition: wanderTarget,
+      score: exploreScore,
+      reason:
+        drives.curiosity > 55
+          ? `Curiosity rising (${Math.round(drives.curiosity)}%). Seeking novel nodes or peers.`
+          : drives.energy > 75
             ? `Well-rested (${Math.round(drives.energy)}% energy). Restless — leaving comfort zone.`
             : `Boredom rising (${Math.round(drives.boredom)}%). Roaming for stimulation.`,
-      },
     };
-  }
-
-  return {
-    restUtility,
-    decision: {
+  } else {
+    chosenRational = {
       action: "wander",
       targetNodeId: null,
       targetPosition: wanderTarget,
       score: 24,
       reason: "Homeostasis stable. Exploring calmly.",
-    },
+    };
+  }
+
+  const isPracticing =
+    chosenRational.action === "practice_domain" &&
+    Boolean(chosenRational.targetDomain);
+  const practiceDomain = isPracticing
+    ? (chosenRational.targetDomain ?? null)
+    : null;
+  const practiceSkill = practiceDomain ? skills[practiceDomain] : 0;
+
+  return {
+    decision: chosenRational,
+    restUtility,
+    flowActive: isPracticing && practiceSkill >= SKILL_FLOW_THRESHOLD,
+    flowDomain:
+      isPracticing && practiceSkill >= SKILL_FLOW_THRESHOLD
+        ? practiceDomain
+        : null,
+    frustrationActive:
+      isPracticing && practiceSkill < SKILL_FRUSTRATION_THRESHOLD,
   };
 }
 
 /**
  * Layer 2: Emotional Impulse Mind
- * Shaped by the entity's Early Imprint profile:
- * - Reacts to Familiar / Chaotic Nodes' allure auras (perceivedComfort & curiosityPull)
- * - Chases High-Dopamine Reward Nodes under craving, boredom, withdrawal, or cue temptation
- * - For Avoidant imprint, recoils from flagged traps and prolonged closeness in Recharge zones
+ * Shaped by Formative Upbringing:
+ * - Reacts to Familiar / Chaotic allure auras
+ * - Chases Cheap Dopamine Reward Nodes under craving, skill frustration, withdrawal, or cue lure
+ * - Social impulses: Avoidant drifts away from crowds; Chaotic is drawn to high-stress peers
  */
 export function evaluateImpulseMind(
   entityPos: Vec2,
   drives: Drives,
   nodes: WorldNode[],
   nodeMemory: Record<string, NodeMemoryEntry>,
+  habituation: Record<string, number>,
+  peers: PeerSnapshot[],
   neuro: NeuroState,
-  imprint: ImprintProfile,
+  upbringing: UpbringingArchetype,
+  frustrationActive: boolean,
+  flowActive: boolean,
   wanderTarget: Vec2,
   worldWidth: number,
   worldHeight: number,
@@ -736,11 +1117,14 @@ export function evaluateImpulseMind(
   allureActive: boolean;
   allureStrength: number;
 } {
-  const profile = IMPRINT_PROFILES[imprint];
+  const profile = UPBRINGING_PROFILES[upbringing];
   const knownTraps = nodes.filter(
     (n) => nodeMemory[n.id]?.flaggedAsTrap === true
   );
   const chaoticNodes = nodes.filter((n) => n.type === "chaotic");
+
+  // Flow State naturally calms impulsive cravings (clean dopamine + absorption)
+  const flowCalmFactor = flowActive ? 0.56 : 1.0;
 
   const candidates: Array<{
     decision: MindDecision;
@@ -751,15 +1135,16 @@ export function evaluateImpulseMind(
 
   const noCue: CueTemptation = { active: false, multiplier: 1, proximity: 0 };
 
-  // Candidate A: Familiar / Chaotic Node Allure (Imprint-conditioned perception)
+  // Candidate A: Familiar / Chaotic Node Allure
   let bestChaotic: ChaoticAllureEvaluation | null = null;
   for (const node of chaoticNodes) {
     const evalResult = evaluateChaoticAllure(
       entityPos,
       node,
       drives,
-      imprint,
+      upbringing,
       nodeMemory,
+      habituation,
       tuning
     );
     if (!bestChaotic || evalResult.urgeScore > bestChaotic.urgeScore) {
@@ -767,41 +1152,35 @@ export function evaluateImpulseMind(
     }
   }
 
-  if (bestChaotic && bestChaotic.urgeScore >= 16) {
-    const { node, urgeScore, allureStrength, isFlaggedTrap, insideNode } =
-      bestChaotic;
+  if (bestChaotic && bestChaotic.urgeScore * flowCalmFactor >= 16) {
+    const { node, allureStrength, isFlaggedTrap, insideNode } = bestChaotic;
+    const urgeScore = clamp(bestChaotic.urgeScore * flowCalmFactor, 0, 100);
     let reason: string;
 
-    if (imprint === "chaos-bonded") {
+    if (upbringing === "chaotic") {
       if (isFlaggedTrap) {
-        reason = `Chaos-bonded imprint: ${node.label} feels magnetically comforting under stress (${Math.round(
+        reason = `Chaotic upbringing: ${node.label} feels magnetically familiar under stress (${Math.round(
           drives.stress
-        )}%), ignoring known trap cost.`;
+        )}%), overriding trap memory.`;
       } else if (drives.stress > 40) {
-        reason = `Chaos-bonded pull: familiar tension at ${node.label} feels soothing when stressed (${Math.round(
+        reason = `Chaotic pull: familiar turbulence at ${node.label} feels soothing when stressed (${Math.round(
           drives.stress
         )}%).`;
       } else {
-        reason = `Chaos-bonded familiarity: warm allure aura draws impulse toward ${node.label}.`;
+        reason = `Chaotic familiarity: warm allure aura pulls impulse toward ${node.label}.`;
       }
-    } else if (imprint === "approval-seeker") {
-      if (isFlaggedTrap) {
-        reason = `Approval-seeker urge: lured back by ${node.label}'s bright allure despite prior stress fallout.`;
-      } else {
-        reason = `Approval-seeker pull: high curiosity & allure emitted by ${node.label}.`;
-      }
-    } else if (imprint === "avoidant") {
-      if (isFlaggedTrap) {
-        reason = `Residual curiosity toward ${node.label}, tempered by avoidant caution.`;
-      } else {
-        reason = `Fleeting intrigue toward unverified aura of ${node.label}.`;
-      }
+    } else if (upbringing === "strict") {
+      reason = isFlaggedTrap
+        ? `Residual tension toward ${node.label}, mostly checked by strict restraint.`
+        : `Brief intrigue toward intense aura of ${node.label}.`;
+    } else if (upbringing === "avoidant") {
+      reason = isFlaggedTrap
+        ? `Residual curiosity toward ${node.label}, tempered by avoidant recoil.`
+        : `Fleeting intrigue toward unverified aura of ${node.label}.`;
     } else {
-      if (isFlaggedTrap) {
-        reason = `Minimal residual pull toward flagged trap ${node.label}.`;
-      } else {
-        reason = `Mild curiosity toward unverified familiar aura at ${node.label}.`;
-      }
+      reason = isFlaggedTrap
+        ? `Minimal residual pull toward flagged trap ${node.label}.`
+        : `Mild curiosity toward unverified aura at ${node.label}.`;
     }
 
     candidates.push({
@@ -818,9 +1197,9 @@ export function evaluateImpulseMind(
     });
   }
 
-  // Candidate B: High-Dopamine Reward Craving
+  // Candidate B: Cheap Dopamine Reward Craving (heightened by low-skill frustration!)
   const trapAvoidance =
-    imprint === "secure" ? 0.55 : imprint === "avoidant" ? 0.5 : 0.1;
+    upbringing === "secure" ? 0.55 : upbringing === "avoidant" ? 0.5 : 0.12;
   const bestReward = findBestNode(
     entityPos,
     nodes,
@@ -832,20 +1211,26 @@ export function evaluateImpulseMind(
   if (bestReward) {
     const d = distance(entityPos, bestReward.position);
     const insideReward = d <= bestReward.radius + 10;
-    const cue = computeCueTemptation(entityPos, bestReward, imprint);
+    const cue = computeCueTemptation(entityPos, bestReward, upbringing);
 
-    const acuteStressBoost = drives.stress > 45 ? (drives.stress - 45) * 0.3 : 0;
+    const acuteStressBoost = drives.stress > 42 ? (drives.stress - 42) * 0.32 : 0;
     const boredomBoost =
       drives.boredom > 32
         ? (drives.boredom - 32) * 0.36 * tuning.boredomSensitivity
         : 0;
+    // Frustration while learning a low-skill (<20) domain tempts quitting for Cheap Dopamine!
+    const frustrationEscapeBoost = frustrationActive
+      ? (18 + drives.stress * 0.25) / profile.frustrationPersistence
+      : 0;
 
     const rawBase = Math.max(
       12,
-      (neuro.cravingLevel + acuteStressBoost + boredomBoost) *
+      (neuro.cravingLevel +
+        acuteStressBoost +
+        boredomBoost +
+        frustrationEscapeBoost) *
         profile.rewardCravingScale
     );
-    // Brief refractory dip during reward cooldown + exhaustion damp prevents permanent 0-energy camping
     const rewardCooldownFactor = bestReward.cooldown > 0 ? 0.62 : 1.0;
     const rewardExhaustionDamp = drives.energy < 22 ? 0.58 : 1.0;
     const urgeScore = clamp(
@@ -853,17 +1238,17 @@ export function evaluateImpulseMind(
         tuning.impulsivity *
         cue.multiplier *
         rewardCooldownFactor *
-        rewardExhaustionDamp,
-      10,
+        rewardExhaustionDamp *
+        flowCalmFactor,
+      8,
       100
     );
 
     let reason: string;
-    if (cue.active && cue.multiplier >= 1.45) {
-      reason =
-        imprint === "approval-seeker"
-          ? `Approval-seeker cue spike (×${cue.multiplier.toFixed(1)}) — intense craving near ${bestReward.label}.`
-          : `Cue temptation (×${cue.multiplier.toFixed(1)}) — proximity to ${bestReward.label} spikes craving.`;
+    if (frustrationActive && urgeScore >= 40) {
+      reason = `Learning frustration (<20 skill) — tempted to quit and relapse into Cheap Dopamine at ${bestReward.label}.`;
+    } else if (cue.active && cue.multiplier >= 1.45) {
+      reason = `Cue temptation (×${cue.multiplier.toFixed(1)}) — proximity to ${bestReward.label} spikes craving.`;
     } else if (neuro.withdrawalActive && drives.energy < 38) {
       reason = `Withdrawal + fatigue ignored — chasing ${bestReward.label} (${Math.round(
         neuro.dopamineEfficiency * 100
@@ -879,11 +1264,7 @@ export function evaluateImpulseMind(
     } else if (drives.stress > 55) {
       reason = `Stressed (${Math.round(
         drives.stress
-      )}%). Escaping via dopamine at ${bestReward.label}.`;
-    } else if (drives.energy < 35) {
-      reason = `Exhausted (${Math.round(
-        drives.energy
-      )}%), yet craving quick hit from ${bestReward.label}.`;
+      )}%). Escaping via Cheap Dopamine at ${bestReward.label}.`;
     } else {
       reason = `Mild pull toward ${bestReward.label}.`;
     }
@@ -902,8 +1283,90 @@ export function evaluateImpulseMind(
     });
   }
 
-  // Candidate C: Avoidant Imprint — defensive recoil from flagged traps or stifling recharge closeness
-  if (imprint === "avoidant") {
+  // Candidate C: Social Upbringing Impulses
+  // 1. Avoidant: gains stress when crowded and drifts away from nearby peers
+  if (upbringing === "avoidant" && peers.length > 0) {
+    const crowd = computeCrowdDriftTarget(
+      entityPos,
+      peers,
+      worldWidth,
+      worldHeight
+    );
+    if (crowd.crowdCount > 0) {
+      const proximityUrgency = clamp(
+        1 - crowd.nearestDist / AVOIDANT_CROWD_RADIUS,
+        0,
+        1
+      );
+      const driftScore = clamp(
+        (42 + crowd.crowdCount * 16 + proximityUrgency * 22 + drives.stress * 0.28) *
+          tuning.impulsivity,
+        30,
+        94
+      );
+      candidates.push({
+        cue: noCue,
+        allureActive: false,
+        allureStrength: 0,
+        decision: {
+          action: "social_drift",
+          targetNodeId: null,
+          targetPosition: crowd.target,
+          score: driftScore,
+          reason: `Avoidant crowding (${crowd.crowdCount} nearby ${
+            crowd.crowdCount === 1 ? "peer" : "peers"
+          }) — stress climbing, drifting away for space.`,
+        },
+      });
+    }
+  }
+
+  // 2. Chaotic: drawn toward high-stress peers
+  if (upbringing === "chaotic" && peers.length > 0 && !flowActive) {
+    let bestPeer: PeerSnapshot | null = null;
+    let bestPeerScore = 0;
+
+    for (const peer of peers) {
+      if (peer.stress < CHAOTIC_STRESS_PEER_THRESHOLD) continue;
+      const d = distance(entityPos, peer.position);
+      if (d > 380 || d < 32) continue;
+      const hab = habituation[peer.id] ?? 0;
+      const proximity = clamp(1 - d / 380, 0.2, 1);
+      const peerPull = clamp(
+        ((peer.stress - 32) * 0.92 + drives.stress * 0.25) *
+          proximity *
+          (1 - hab * 0.35) *
+          tuning.impulsivity,
+        0,
+        92
+      );
+      if (peerPull > bestPeerScore) {
+        bestPeerScore = peerPull;
+        bestPeer = peer;
+      }
+    }
+
+    if (bestPeer && bestPeerScore >= 32) {
+      candidates.push({
+        cue: noCue,
+        allureActive: true,
+        allureStrength: clamp(bestPeerScore / 100, 0, 1),
+        decision: {
+          action: "social_seek",
+          targetNodeId: null,
+          targetPeerId: bestPeer.id,
+          targetPosition: bestPeer.position,
+          score: bestPeerScore,
+          reason: `Chaotic contagion: drawn toward high-stress peer ${bestPeer.name} (${Math.round(
+            bestPeer.stress
+          )}% stress).`,
+        },
+      });
+    }
+  }
+
+  // Candidate D: Avoidant trap recoil & comfort detachment
+  if (upbringing === "avoidant") {
     const escape = computeTrapEscapeTarget(
       entityPos,
       knownTraps,
@@ -927,50 +1390,14 @@ export function evaluateImpulseMind(
         },
       });
     }
-
-    // Unease from lingering in Recharge comfort once partially rested
-    const nearRecharge = nodes.find(
-      (n) =>
-        n.type === "recharge" &&
-        distance(entityPos, n.position) <= n.radius + 32
-    );
-    if (nearRecharge && drives.energy >= 48 && drives.boredom >= 34) {
-      const detachDir = normalize({
-        x: entityPos.x - nearRecharge.position.x + (wanderTarget.x - entityPos.x) * 0.35,
-        y: entityPos.y - nearRecharge.position.y + (wanderTarget.y - entityPos.y) * 0.35,
-      });
-      const detachTarget: Vec2 = {
-        x: clamp(entityPos.x + detachDir.x * 180, 48, worldWidth - 48),
-        y: clamp(entityPos.y + detachDir.y * 180, 48, worldHeight - 48),
-      };
-      const detachScore = clamp(
-        (38 + (drives.boredom - 30) * 0.65 + (drives.energy - 45) * 0.35) *
-          tuning.impulsivity,
-        24,
-        88
-      );
-      candidates.push({
-        cue: noCue,
-        allureActive: false,
-        allureStrength: 0,
-        decision: {
-          action: "wander",
-          targetNodeId: null,
-          targetPosition: detachTarget,
-          score: detachScore,
-          reason: `Avoidant unease: prolonged stillness at ${nearRecharge.label} feels stifling — detaching.`,
-        },
-      });
-    }
   }
 
-  // Pick the strongest emotional impulse candidate
   if (candidates.length > 0) {
     candidates.sort((a, b) => b.decision.score - a.decision.score);
     return candidates[0];
   }
 
-  // Fallback agitation when no nodes are compelling
+  // Fallback agitation
   if (neuro.cravingLevel > 44 || drives.boredom > 60) {
     return {
       cue: noCue,
@@ -982,7 +1409,8 @@ export function evaluateImpulseMind(
         targetPosition: wanderTarget,
         score: clamp(
           Math.max(neuro.cravingLevel * 0.78, drives.boredom * 0.72) *
-            tuning.impulsivity,
+            tuning.impulsivity *
+            flowCalmFactor,
           0,
           92
         ),
@@ -1001,49 +1429,91 @@ export function evaluateImpulseMind(
       action: "wander",
       targetNodeId: null,
       targetPosition: wanderTarget,
-      score: clamp(16 * tuning.impulsivity, 8, 40),
-      reason: "Emotional drive quiet.",
+      score: clamp(14 * tuning.impulsivity * flowCalmFactor, 6, 36),
+      reason: flowActive
+        ? "Flow State absorbing attention — emotional impulses quiet."
+        : "Emotional drive quiet.",
     },
   };
 }
 
+export interface ArbitrateInput {
+  entityPos: Vec2;
+  drives: Drives;
+  nodes: WorldNode[];
+  nodeMemory: Record<string, NodeMemoryEntry>;
+  skills: SkillSet;
+  affinities: SkillSet;
+  habituation: Record<string, number>;
+  peers: PeerSnapshot[];
+  upbringing: UpbringingArchetype;
+  entityComfortBias: number;
+  wanderTarget: Vec2;
+  worldWidth: number;
+  worldHeight: number;
+  timeSinceLastReward: number;
+  previousActiveMind: ActiveMind;
+  previousRationalAction: MindAction;
+  previousTargetNodeId: string | null;
+  tuning: TuningParams;
+}
+
 /**
- * Arbitrates between the Rational Mind (hindsight-informed) and Emotional Impulse Mind
- * (imprint-conditioned). Detects explicit Rational-vs-Imprint tension whenever the Impulse
- * Mind is pulled toward a node Rational has already flagged as a known trap.
+ * Arbitrates between the Rational Mind (hindsight, curiosity, mastery, Flow) and
+ * Emotional Impulse Mind (upbringing conditioning, cheap dopamine relapse, social impulses).
  */
-export function arbitrateMinds(
-  entityPos: Vec2,
-  drives: Drives,
-  nodes: WorldNode[],
-  nodeMemory: Record<string, NodeMemoryEntry>,
-  imprint: ImprintProfile,
-  wanderTarget: Vec2,
-  worldWidth: number,
-  worldHeight: number,
-  timeSinceLastReward: number,
-  previousActiveMind: ActiveMind,
-  previousRationalAction: MindAction,
-  tuning: TuningParams = DEFAULT_TUNING
-): ArbitrationResult {
+export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
+  const {
+    entityPos,
+    drives,
+    nodes,
+    nodeMemory,
+    skills,
+    affinities,
+    habituation,
+    peers,
+    upbringing,
+    entityComfortBias,
+    wanderTarget,
+    worldWidth,
+    worldHeight,
+    timeSinceLastReward,
+    previousActiveMind,
+    previousRationalAction,
+    previousTargetNodeId,
+    tuning,
+  } = input;
+
   const neuro = evaluateNeuroState(
     drives,
     entityPos,
     nodes,
     timeSinceLastReward,
-    imprint,
+    upbringing,
     tuning
   );
 
-  const { decision: rawRational, restUtility } = evaluateRationalMind(
+  const {
+    decision: rawRational,
+    restUtility,
+    flowActive,
+    flowDomain,
+    frustrationActive,
+  } = evaluateRationalMind(
     entityPos,
     drives,
     nodes,
     nodeMemory,
+    skills,
+    affinities,
+    habituation,
+    upbringing,
+    entityComfortBias,
     wanderTarget,
     worldWidth,
     worldHeight,
     previousRationalAction,
+    previousTargetNodeId,
     tuning
   );
 
@@ -1057,8 +1527,12 @@ export function arbitrateMinds(
     drives,
     nodes,
     nodeMemory,
+    habituation,
+    peers,
     neuro,
-    imprint,
+    upbringing,
+    frustrationActive,
+    flowActive,
     wanderTarget,
     worldWidth,
     worldHeight,
@@ -1077,7 +1551,6 @@ export function arbitrateMinds(
     ? impulseTargetMemory?.label ?? null
     : null;
 
-  // Enrich Rational's visible reasoning when actively countering an Imprint pull to a known trap
   let rational = rawRational;
   if (
     patternTensionActive &&
@@ -1097,26 +1570,33 @@ export function arbitrateMinds(
     impulse.action !== rational.action ||
     impulse.targetNodeId !== rational.targetNodeId;
 
-  // Hysteresis prevents frame-to-frame oscillation near the override boundary
   const hysteresis = previousActiveMind === "impulse" ? -4.5 : 4.5;
-  // Critical survival instinct gives Rational a boost when energy is nearly depleted
-  const survivalFloorBoost = drives.energy < 22 ? (22 - drives.energy) * 1.85 : 0;
+  const survivalFloorBoost =
+    drives.energy < 22 ? (22 - drives.energy) * 1.85 : 0;
+  // Flow State reinforces executive focus so entities stay in flow rather than relapsing
+  const flowFocusBoost = flowActive ? 14 : 0;
   const controlThreshold = clamp(
-    neuro.effectiveWillpower + hysteresis + survivalFloorBoost,
+    neuro.effectiveWillpower + hysteresis + survivalFloorBoost + flowFocusBoost,
     8,
-    95
+    96
   );
   const overrideMargin = impulse.score - controlThreshold;
 
   const isRewardImpulse =
     impulse.action === "seek_reward" || impulse.action === "consume_reward";
+  const isSocialImpulse =
+    impulse.action === "social_drift" || impulse.action === "social_seek";
   const isStrongImpulse =
-    ((isRewardImpulse || isChaoticImpulse) && impulse.score >= 26) ||
+    ((isRewardImpulse || isChaoticImpulse || isSocialImpulse) &&
+      impulse.score >= 28) ||
     impulse.score >= 52;
 
   const isOverride = mindsConflict && isStrongImpulse && overrideMargin > 0;
   const activeMind: ActiveMind = isOverride ? "impulse" : "rational";
   const chosen = isOverride ? impulse : rational;
+
+  const effectiveFlowActive = !isOverride && flowActive;
+  const effectiveFrustrationActive = !isOverride && frustrationActive;
 
   return {
     rational,
@@ -1124,7 +1604,7 @@ export function arbitrateMinds(
     activeMind,
     chosen,
     isOverride,
-    imprint,
+    upbringing,
     overrideMargin,
     effectiveWillpower: neuro.effectiveWillpower,
     cravingLevel: neuro.cravingLevel,
@@ -1138,26 +1618,40 @@ export function arbitrateMinds(
     patternTensionActive,
     tensionNodeLabel,
     restUtility,
+    flowActive: effectiveFlowActive,
+    flowDomain: effectiveFlowActive ? flowDomain : null,
+    frustrationActive: effectiveFrustrationActive,
   };
 }
 
-export function formatActionLabel(action: MindAction): string {
+export function formatActionLabel(
+  action: MindAction,
+  domain?: PassionDomain | null
+): string {
   switch (action) {
     case "seek_recharge":
       return "Seek Recharge";
     case "rest":
       return "Rest & Recover";
     case "seek_reward":
-      return "Chase Reward";
+      return "Chase Cheap DA";
     case "consume_reward":
-      return "Binge Reward";
+      return "Binge Cheap DA";
     case "seek_chaotic":
       return "Drawn to Familiar";
     case "engage_chaotic":
       return "Engage Familiar";
+    case "seek_domain":
+      return domain ? `Explore ${DOMAIN_SPECS[domain].label}` : "Explore Domain";
+    case "practice_domain":
+      return domain ? `Practice ${DOMAIN_SPECS[domain].label}` : "Practice Craft";
     case "avoid_trap":
       return "Avoid Known Trap";
+    case "social_seek":
+      return "Drawn to Stress";
+    case "social_drift":
+      return "Drift From Crowd";
     case "wander":
-      return "Wander";
+      return "Explore";
   }
 }

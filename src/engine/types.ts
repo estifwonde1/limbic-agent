@@ -3,13 +3,21 @@ export interface Vec2 {
   y: number;
 }
 
-export type NodeType = "recharge" | "reward" | "chaotic";
+export type PassionDomain = "art" | "science" | "rhythm";
 
-export type ImprintProfile =
-  | "chaos-bonded"
-  | "approval-seeker"
-  | "avoidant"
-  | "secure";
+export type NodeType =
+  | "recharge"
+  | "reward"
+  | "chaotic"
+  | PassionDomain;
+
+export type UpbringingArchetype = "secure" | "chaotic" | "avoidant" | "strict";
+
+export interface SkillSet {
+  art: number;
+  science: number;
+  rhythm: number;
+}
 
 export interface WorldNode {
   id: string;
@@ -59,16 +67,18 @@ export interface DelayedTriggerEffect {
 export interface Drives {
   /** Physical & mental stamina [0..100] */
   energy: number;
-  /** Acute & withdrawal tension [0..100] */
+  /** Acute, frustration & withdrawal tension [0..100] */
   stress: number;
   /** Neurochemical reward state [0..100] */
   dopamine: number;
-  /** Receptor desensitization from repeated rewards [0..100] */
+  /** Receptor desensitization from cheap dopamine rewards [0..100] */
   tolerance: number;
   /** Executive control reserve [0..100] */
   willpower: number;
   /** Stimulation deficit & restlessness from idling or comfort zones [0..100] */
   boredom: number;
+  /** Exploratory drive that rises when idle and drops with habituation [0..100] */
+  curiosity: number;
 }
 
 export interface TuningParams {
@@ -87,7 +97,11 @@ export type MindAction =
   | "consume_reward"
   | "seek_chaotic"
   | "engage_chaotic"
+  | "seek_domain"
+  | "practice_domain"
   | "avoid_trap"
+  | "social_seek"
+  | "social_drift"
   | "wander";
 
 export interface MindDecision {
@@ -97,6 +111,8 @@ export interface MindDecision {
   /** Priority (Rational) or urge intensity (Impulse) [0..100] */
   score: number;
   reason: string;
+  targetDomain?: PassionDomain | null;
+  targetPeerId?: string | null;
 }
 
 export type ActiveMind = "rational" | "impulse";
@@ -107,13 +123,13 @@ export interface ArbitrationResult {
   activeMind: ActiveMind;
   chosen: MindDecision;
   isOverride: boolean;
-  /** Active early imprint profile shaping emotional impulse perception */
-  imprint: ImprintProfile;
+  /** Active formative upbringing archetype shaping perception and resilience */
+  upbringing: UpbringingArchetype;
   /** Positive when impulse urge exceeds effective willpower threshold */
   overrideMargin: number;
-  /** Willpower adjusted by energy fatigue, stress load, and imprint stability [0..100] */
+  /** Willpower adjusted by energy fatigue, stress load, and upbringing stability [0..100] */
   effectiveWillpower: number;
-  /** Computed dopamine craving intensity [0..100] */
+  /** Computed cheap-dopamine craving intensity [0..100] */
   cravingLevel: number;
   /** True when tolerance-induced withdrawal is generating stress */
   withdrawalActive: boolean;
@@ -121,7 +137,7 @@ export interface ArbitrationResult {
   withdrawalRate: number;
   /** Dopamine return multiplier [0..1] after tolerance diminishing returns */
   dopamineEfficiency: number;
-  /** True when close proximity to a Reward Node sharply multiplies impulse craving */
+  /** True when close proximity to a Cheap Dopamine Node sharply multiplies impulse craving */
   cueTemptationActive: boolean;
   /** Proximity temptation multiplier applied to Emotional Impulse score [1..2.5] */
   cueMultiplier: number;
@@ -131,13 +147,26 @@ export interface ArbitrationResult {
   allureStrength: number;
   /** True when Impulse is pulled toward a node Rational has flagged as a known trap */
   patternTensionActive: boolean;
-  /** Label of the flagged trap node creating Rational-vs-Imprint tension */
+  /** Label of the flagged trap node creating Rational-vs-Upbringing tension */
   tensionNodeLabel: string | null;
   /** Current steep-curve Comfort/Rest utility [0..100] */
   restUtility: number;
+  /** True when practicing a domain at skill >= 35 */
+  flowActive: boolean;
+  /** Domain currently triggering Flow State, if any */
+  flowDomain: PassionDomain | null;
+  /** True when practicing a domain at skill < 20 and experiencing frustration stress */
+  frustrationActive: boolean;
 }
 
-export type DecisionLogKind = "rational" | "override" | "event" | "pattern";
+export type DecisionLogKind =
+  | "rational"
+  | "override"
+  | "event"
+  | "pattern"
+  | "flow"
+  | "passion"
+  | "social";
 
 export interface DecisionLogEntry {
   id: string;
@@ -151,7 +180,7 @@ export interface DecisionLogEntry {
   actualReason: string;
   override: boolean;
   patternTension: boolean;
-  imprint: ImprintProfile;
+  upbringing: UpbringingArchetype;
   summary: string;
   drivesSnapshot: Drives;
 }
@@ -161,6 +190,8 @@ export interface TrailPoint {
   y: number;
   activeMind: ActiveMind;
   age: number;
+  inFlow: boolean;
+  domain: PassionDomain | null;
 }
 
 export interface FeedbackPulse {
@@ -171,7 +202,11 @@ export interface FeedbackPulse {
     | "override"
     | "boredom"
     | "delayed_spike"
-    | "pattern";
+    | "pattern"
+    | "flow"
+    | "passion"
+    | "frustration"
+    | "social";
   x: number;
   y: number;
   text: string;
@@ -179,16 +214,64 @@ export interface FeedbackPulse {
   maxTtl: number;
 }
 
-export interface EntityState {
+export type SocialReactionKind =
+  | "co_regulating"
+  | "soothed"
+  | "crowded"
+  | "drawn_to_stress"
+  | "contagion";
+
+export interface SocialState {
+  activeReaction: SocialReactionKind | null;
+  nearbyPeerCount: number;
+  nearestPeerId: string | null;
+  stressDeltaPerSec: number;
+  label: string | null;
+}
+
+export interface SocialLink {
+  fromId: string;
+  toId: string;
+  kind: "co_regulate" | "crowded" | "stress_pull" | "contagion";
+  strength: number;
+}
+
+export interface Entity {
+  id: string;
+  name: string;
   position: Vec2;
   velocity: Vec2;
   heading: number;
   radius: number;
-  imprint: ImprintProfile;
+  upbringing: UpbringingArchetype;
+  /** Upbringing baseline willpower reserve */
+  baselineWillpower: number;
+  /** Multiplier applied to incoming stress */
+  stressSensitivity: number;
+  /** Per-entity baseline comfort bias from upbringing */
+  comfortBias: number;
+  /** Hidden initial domain affinities shaping curiosity & learning resonance */
+  affinities: SkillSet;
+  /** Domain mastery levels [0..100] */
+  skills: SkillSet;
+  /** Crystallized Core Passion once any skill reaches >= 60 */
+  corePassion: PassionDomain | null;
+  /** Highest emerging or crystallized passion domain (>= 20) for visual expression */
+  dominantPassion: PassionDomain | null;
+  /** True while actively practicing a domain with skill >= 35 */
+  inFlowState: boolean;
+  /** Domain currently in Flow State */
+  flowDomain: PassionDomain | null;
+  /** True while practicing a domain with skill < 20 (experiencing learning frustration) */
+  frustrated: boolean;
   drives: Drives;
   arbitration: ArbitrationResult;
   nodeMemory: Record<string, NodeMemoryEntry>;
+  /** Per-target habituation [0..1] keyed by nodeId or peerId */
+  habituation: Record<string, number>;
   delayedEffects: DelayedTriggerEffect[];
+  socialState: SocialState;
+  decisionLog: DecisionLogEntry[];
   wanderTarget: Vec2;
   timeSinceLastReward: number;
   comfortDwellTime: number;
@@ -199,9 +282,12 @@ export interface EntityState {
   trail: TrailPoint[];
 }
 
+export type EntityState = Entity;
+
 export interface SimulationConfig {
   worldWidth: number;
   worldHeight: number;
+  maxEntities: number;
   maxLogEntries: number;
   maxTrailLength: number;
 }
@@ -212,8 +298,9 @@ export interface SimulationState {
   worldWidth: number;
   worldHeight: number;
   tuning: TuningParams;
-  entity: EntityState;
+  entities: Entity[];
+  selectedEntityId: string;
   nodes: WorldNode[];
-  decisionLog: DecisionLogEntry[];
   pulses: FeedbackPulse[];
+  socialLinks: SocialLink[];
 }

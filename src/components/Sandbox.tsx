@@ -1,12 +1,15 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { AutonomousSimulation } from "@/engine/simulation";
+import {
+  AutonomousSimulation,
+  DEFAULT_SIMULATION_CONFIG,
+} from "@/engine/simulation";
 import type {
-  ImprintProfile,
   NodeType,
   SimulationState,
   TuningParams,
+  UpbringingArchetype,
   Vec2,
 } from "@/engine/types";
 import { EntityCanvas } from "./EntityCanvas";
@@ -23,7 +26,7 @@ export function Sandbox() {
   const [snapshot, setSnapshot] = useState<SimulationState>(() =>
     simRef.current!.getSnapshot()
   );
-  const [selectedTool, setSelectedTool] = useState<NodeType>("chaotic");
+  const [selectedTool, setSelectedTool] = useState<NodeType>("art");
   const [isPaused, setIsPaused] = useState(false);
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(1);
 
@@ -93,6 +96,42 @@ export function Sandbox() {
     [syncSnapshotNow]
   );
 
+  const handleSelectEntity = useCallback(
+    (entityId: string) => {
+      if (simRef.current?.selectEntity(entityId)) {
+        syncSnapshotNow();
+      }
+    },
+    [syncSnapshotNow]
+  );
+
+  const handleSpawnEntity = useCallback(
+    (upbringing: UpbringingArchetype) => {
+      const created = simRef.current?.spawnEntity(upbringing);
+      if (created) {
+        syncSnapshotNow();
+      }
+    },
+    [syncSnapshotNow]
+  );
+
+  const handleRemoveEntity = useCallback(
+    (entityId: string) => {
+      if (simRef.current?.removeEntity(entityId)) {
+        syncSnapshotNow();
+      }
+    },
+    [syncSnapshotNow]
+  );
+
+  const handleUpbringingChange = useCallback(
+    (entityId: string, upbringing: UpbringingArchetype) => {
+      simRef.current?.setEntityUpbringing(entityId, upbringing);
+      syncSnapshotNow();
+    },
+    [syncSnapshotNow]
+  );
+
   const handleReset = useCallback(() => {
     simRef.current?.reset();
     syncSnapshotNow();
@@ -102,14 +141,6 @@ export function Sandbox() {
     simRef.current?.clearNodes();
     syncSnapshotNow();
   }, [syncSnapshotNow]);
-
-  const handleImprintChange = useCallback(
-    (imprint: ImprintProfile) => {
-      simRef.current?.setImprint(imprint);
-      syncSnapshotNow();
-    },
-    [syncSnapshotNow]
-  );
 
   const handleTuningChange = useCallback(
     (partial: Partial<TuningParams>) => {
@@ -133,7 +164,7 @@ export function Sandbox() {
             Autonomous Mind Sandbox
           </h1>
           <span className="hidden truncate text-[11px] text-zinc-500 md:inline">
-            Early Imprints · Masked Triggers · Hindsight Pattern Learning
+            Formative Upbringings · Curiosity &amp; Passions · Social Co-Regulation
           </span>
         </div>
 
@@ -189,9 +220,13 @@ export function Sandbox() {
             simRef={simRef as React.MutableRefObject<AutonomousSimulation>}
             selectedTool={selectedTool}
             onSelectTool={setSelectedTool}
+            entityCount={snapshot.entities.length}
+            maxEntities={DEFAULT_SIMULATION_CONFIG.maxEntities}
             isPaused={isPaused}
             onSpawnNode={handleSpawnNode}
             onRemoveNode={handleRemoveNode}
+            onSelectEntity={handleSelectEntity}
+            onSpawnEntity={handleSpawnEntity}
           />
         </div>
 
@@ -199,7 +234,9 @@ export function Sandbox() {
         <div className="flex min-h-0 flex-col overflow-hidden lg:col-span-4">
           <MindInspector
             state={snapshot}
-            onImprintChange={handleImprintChange}
+            onSelectEntity={handleSelectEntity}
+            onRemoveEntity={handleRemoveEntity}
+            onUpbringingChange={handleUpbringingChange}
             onTuningChange={handleTuningChange}
             onResetTuning={handleResetTuning}
           />
