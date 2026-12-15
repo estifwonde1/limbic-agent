@@ -57,6 +57,7 @@ export interface DelayedTriggerEffect {
   sourceNodeId: string;
   sourceNodeLabel: string;
   sourceNodeType: NodeType;
+  sourcePosition?: Vec2;
   remainingTime: number;
   totalDelay: number;
   stressSpike: number;
@@ -104,30 +105,224 @@ export type MindAction =
   | "social_drift"
   | "wander";
 
+export interface ForesightStepSnapshot {
+  /** Simulated time offset in seconds (1.5s for Step 1, 3.0s for Step 2) */
+  timeSeconds: number;
+  /** Projected energy [0..100] */
+  energy: number;
+  /** Projected stress [0..100] */
+  stress: number;
+  /** Projected tolerance [0..100] */
+  tolerance: number;
+  /** Projected dopamine [0..100] */
+  dopamine: number;
+}
+
 export interface ActionForesight {
-  /** Projected energy [0..100] over a 2-step horizon (action + immediate consequence) */
+  /** Total foresight lookahead horizon in seconds (3s across 2 steps) */
+  horizonSeconds: number;
+  /** Step 1 (0 -> 1.5s): approach & immediate action impact */
+  step1: ForesightStepSnapshot;
+  /** Step 2 (1.5 -> 3.0s): aftermath, rebound, withdrawal, or stabilization */
+  step2: ForesightStepSnapshot;
+  /** Projected energy [0..100] after the 3-second 2-step simulation */
   predictedEnergy: number;
-  /** Projected crash/burnout/fallout risk [0..100] over a 2-step horizon */
-  predictedCrashRisk: number;
-  /** Projected stress [0..100] after the 2-step consequence */
+  /** Projected stress [0..100] after the 3-second 2-step simulation */
   predictedStress: number;
+  /** Projected tolerance [0..100] after the 3-second 2-step simulation */
+  predictedTolerance: number;
+  /** Projected dopamine [0..100] after the 3-second 2-step simulation */
+  predictedDopamine: number;
+  /** Normalized crash/burnout/fallout risk [0..1] for the Rational Mind */
+  crashRisk: number;
+  /** Percentage mirror of crashRisk [0..100] */
+  predictedCrashRisk: number;
   /** Concise 2-step foresight note */
   summary: string;
 }
 
-export interface EmotionalHotspot {
+export type MemoryTriggerType =
+  | "crash"
+  | "masked_trap"
+  | "energy_crash"
+  | "withdrawal_crash"
+  | "flow"
+  | "core_passion"
+  | "regret";
+
+export interface EmotionalMemory {
   id: string;
   x: number;
   y: number;
-  /** Negative (-1..0) for crash somatic imprint, positive (0..+1) for warm Flow anchor */
+  triggerType: MemoryTriggerType;
+  /** Negative (-1..0) for crash/trap somatic markers, positive (0..+1) for Flow creative anchors */
   valence: number;
-  /** Current somatic imprint strength [0..1] */
+  /** Current somatic marker strength [0..1] */
   intensity: number;
-  /** Intensity decay per second */
-  decay: number;
+  /** Simulation timestamp (seconds) when recorded or reinforced */
+  timestamp: number;
   /** Spatial influence radius (px) */
   radius: number;
-  source: "crash" | "flow" | "trap";
+  /** Intensity decay per second */
+  decay: number;
+  /** Optional short episodic context (node label or cause) */
+  label?: string;
+}
+
+/** Alias preserved for canvas rendering compatibility */
+export type EmotionalHotspot = EmotionalMemory;
+
+export interface SomaticFieldSample {
+  /** Net spatial emotional valence [-1..1] at this point */
+  valence: number;
+  /** Somatic unease [0..1] from nearby negative crash/trap markers */
+  unease: number;
+  /** Warm creative anchor pull [0..1] from nearby positive Flow markers */
+  warmth: number;
+  /** Strongest memory influencing this position */
+  dominantMemory: EmotionalMemory | null;
+  /** Strongest negative somatic marker nearby */
+  nearestNegative: EmotionalMemory | null;
+  /** Strongest positive Flow anchor nearby */
+  nearestPositive: EmotionalMemory | null;
+  /** Number of memories currently within range */
+  activeCount: number;
+}
+
+export type CognitiveState =
+  | "rational"
+  | "hesitating"
+  | "impulse_override"
+  | "self_deception"
+  | "in_flow";
+
+export interface ScheduledRegretSpike {
+  id: string;
+  sourceAction: MindAction;
+  sourceLabel: string;
+  rationalization: string;
+  /** Predicted crashRisk [0..1] at the moment of the risky override */
+  crashRisk: number;
+  /** Entity energy when the override occurred */
+  baselineEnergy: number;
+  /** Entity dopamine when the override occurred */
+  baselineDopamine: number;
+  /** Minimum grace period (s) before a drop triggers regret */
+  minDelay: number;
+  /** Remaining arming window (s) waiting for energy/dopamine drop */
+  remainingTime: number;
+  /** Regret spike magnitude [0..45] once triggered */
+  regretAmount: number;
+  /** Accompanying stress ripple when regret lands */
+  stressRipple: number;
+  originX: number;
+  originY: number;
+  createdAt: number;
+}
+
+export type PrimaryEmotion =
+  | "happy"
+  | "sad"
+  | "confused"
+  | "torn"
+  | "anxious"
+  | "in_flow"
+  | "numb";
+
+export interface EmotionalAppraisal {
+  /** Derived primary emotional state for telemetry and future visual expressions */
+  primary: PrimaryEmotion;
+  /** Emotional intensity [0..100] */
+  intensity: number;
+  /** Short internal reason string derived from drives, memory triggers, and decision conflict */
+  reason: string;
+  /** Secondary underlying emotion if a close runner-up exists */
+  secondary: PrimaryEmotion | null;
+  /** Candidate scores [0..100] across all seven emotional states */
+  scores: Record<PrimaryEmotion, number>;
+}
+
+export interface RelationshipMemory {
+  peerId: string;
+  /** Cached display name of the peer */
+  peerName?: string;
+  /** Learned interpersonal trust [-1..1] (positive after co-regulation, negative after stress/crowding) */
+  trust: number;
+  /** Relational familiarity [0..1] built through shared proximity */
+  familiarity: number;
+  /** Cumulative stress caused by this peer */
+  stressCaused: number;
+  /** Cumulative comfort/co-regulation given by this peer */
+  comfortGiven: number;
+  /** Simulation timestamp (seconds) of most recent proximity interaction */
+  lastInteractionAt: number;
+}
+
+export type DefenseMechanismType =
+  | "none"
+  | "denial"
+  | "hyperfixation"
+  | "withdrawal"
+  | "rebellion";
+
+export interface DefenseMechanismState {
+  active: DefenseMechanismType;
+  /** Activation intensity [0..1] */
+  intensity: number;
+  /** Concise explanation of why this psychological defense engaged */
+  reason: string;
+  /** Minimum persistence timer (s) to avoid rapid flickering */
+  persistence: number;
+}
+
+export type CoreBeliefBiasKind =
+  | "flow_domain"
+  | "calm_fragility"
+  | "exhaustion_loss"
+  | "trap_skepticism"
+  | "social_safety"
+  | "social_guard"
+  | "shortcut_hollow"
+  | "resilient_calm";
+
+export interface CoreSelfBelief {
+  id: string;
+  /** Human-readable self-belief (e.g. "Effort in Art quiets the noise", "Calm never lasts") */
+  statement: string;
+  biasKind: CoreBeliefBiasKind;
+  /** Conviction strength [0..1] */
+  strength: number;
+  /** Adaptive (+1) vs. protective/scarred (-1) belief valence */
+  valence: number;
+  /** Linked domain for domain-specific beliefs */
+  domain?: PassionDomain | null;
+  /** Simulation timestamp (seconds) when formed or last reinforced */
+  updatedAt: number;
+}
+
+export interface NeuroplasticityHistory {
+  /** Cumulative seconds spent in Flow State */
+  flowSeconds: number;
+  /** Cumulative seconds spent in high-stress / exhaustion burnout */
+  burnoutSeconds: number;
+  /** Total crashes or masked-trigger trap hits experienced */
+  crashCount: number;
+  /** Total risky overrides performed while exhausted */
+  exhaustedOverrides: number;
+  /** Times calm or rest was disrupted by delayed fallout or withdrawal */
+  shatteredCalmCount: number;
+  /** Total sustained resistances against impulsive urges */
+  resistedCount: number;
+  /** Drifting baseline selfAwareness [10..95] shaped by Flow vs. Burnout */
+  baselineSelfAwareness: number;
+  /** Initial upbringing baseline selfAwareness */
+  initialSelfAwareness: number;
+  /** Initial upbringing stressSensitivity */
+  initialStressSensitivity: number;
+  /** Net drift applied to baseline selfAwareness */
+  awarenessDrift: number;
+  /** Net drift applied to stressSensitivity */
+  sensitivityDrift: number;
 }
 
 export interface HesitationState {
@@ -201,19 +396,35 @@ export interface ArbitrationResult {
   frustrationActive: boolean;
   /** Rational Mind's 2-step projection of the Impulse Mind's candidate action */
   impulseForesight: ActionForesight;
+  /** Normalized crashRisk [0..1] of the chosen action */
+  crashRisk: number;
+  /** Normalized crashRisk [0..1] of the Impulse Mind's candidate action */
+  impulseCrashRisk: number;
   /** Absolute score gap between Rational and Impulse candidates */
   scoreGap: number;
+  /** Explicit cognitive deliberation state */
+  cognitiveState: CognitiveState;
+  /** Movement speed multiplier applied during deliberation/hesitation [0..1] */
+  movementSpeedMultiplier: number;
   /** True when Rational & Impulse scores are close (<= 12) and entity is hesitating */
   hesitating: boolean;
-  /** True when Impulse overrides Rationality despite high predicted crash risk */
+  /** True when Impulse overrides Rationality despite high predicted crash risk (> 0.6) */
   dissonanceActive: boolean;
+  /** True when a high-risk override (> 0.6) should schedule a delayed regret spike */
+  shouldScheduleRegret: boolean;
   /** Contextual self-deception rationalization generated on high-risk overrides */
   rationalization: string | null;
+  /** Short internal thought reflecting current deliberation, rationalization, or focus */
+  thought: string;
+  /** Active psychological defense mechanism triggered by upbringing & stress/regret */
+  defenseMechanism: DefenseMechanismState;
+  /** Full sampled spatial emotional memory response at entity's current position */
+  somaticSample: SomaticFieldSample;
   /** Net spatial emotional memory valence [-1..1] at entity's current position */
   somaticValence: number;
-  /** Somatic unease [0..1] from negative crash imprints near entity */
+  /** Somatic unease [0..1] from negative crash/trap markers near entity */
   somaticUnease: number;
-  /** Warm creative anchor strength [0..1] from Flow imprints near entity */
+  /** Warm creative anchor strength [0..1] from Flow markers near entity */
   somaticWarmth: number;
 }
 
@@ -222,6 +433,8 @@ export type DecisionLogKind =
   | "override"
   | "dissonance"
   | "regret"
+  | "defense"
+  | "belief"
   | "event"
   | "pattern"
   | "flow"
@@ -336,13 +549,29 @@ export interface Entity {
   selfAwareness: number;
   /** Affective momentum [-1..1]: negative after crashes/regret, positive after Flow/calm */
   emotionalInertia: number;
+  /** Explicit cognitive deliberation state ('rational' | 'hesitating' | 'impulse_override' | 'self_deception' | 'in_flow') */
+  cognitiveState: CognitiveState;
+  /** Derived primary emotional state, intensity (0-100), and internal reason ready for future visual expressions */
+  emotion: EmotionalAppraisal;
+  /** Active psychological defense mechanism ('none' | 'denial' | 'hyperfixation' | 'withdrawal' | 'rebellion') */
+  defenseMechanism: DefenseMechanismState;
+  /** Short internal thought summarizing deliberation, self-deception, or focus */
+  activeThought: string;
+  /** Up to 3 evolving Core Self-Beliefs that subtly bias foresight & emotional appraisal */
+  coreBeliefs: CoreSelfBelief[];
+  /** Long-term Flow vs. Burnout neuroplasticity tracker governing baseline awareness & sensitivity drift */
+  plasticity: NeuroplasticityHistory;
+  /** Per-peer relational memory & trust map keyed by peerId */
+  relationships: Record<string, RelationshipMemory>;
   /** Micro-state when Rational & Impulse scores are close (within 12 points) */
   hesitation: HesitationState;
-  /** Lightweight spatial emotional memory hotspots (negative crash imprints & Flow anchors) */
-  emotionalMemory: EmotionalHotspot[];
-  /** Current self-deception rationalization active during a high-risk override */
+  /** Episodic & spatial emotional memories (negative crash/trap markers & positive Flow anchors) */
+  emotionalMemory: EmotionalMemory[];
+  /** Current self-deception rationalization active during a high-risk (>0.6) override */
   activeRationalization: string | null;
-  /** Highest predicted crash risk from recent risky override awaiting fallout check */
+  /** Scheduled delayed regret spikes awaiting an energy or dopamine drop */
+  scheduledRegretSpikes: ScheduledRegretSpike[];
+  /** Highest predicted crash risk [0..1] from recent risky override awaiting fallout check */
   pendingDissonanceRisk: number;
   /** Remaining window (seconds) where a crash will trigger regret accumulation */
   pendingDissonanceTimer: number;

@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useState } from "react";
+import { getTopCoreBelief } from "@/engine/beliefs";
 import {
+  DEFENSE_LABELS,
   DOMAIN_SPECS,
   formatActionLabel,
   HIGH_CRASH_RISK_THRESHOLD,
@@ -12,8 +14,13 @@ import {
   UPBRINGING_ORDER,
   UPBRINGING_PROFILES,
 } from "@/engine/brain";
+import { EMOTION_LABELS } from "@/engine/emotion";
+import { formatMemoryTriggerLabel } from "@/engine/memory";
+import { summarizePeerTrust } from "@/engine/relationships";
 import type {
+  DefenseMechanismType,
   PassionDomain,
+  PrimaryEmotion,
   SimulationState,
   TuningParams,
   UpbringingArchetype,
@@ -75,6 +82,24 @@ const DOMAIN_ACCENTS: Record<
     text: "text-violet-300",
     badge: "border-violet-500/50 bg-violet-500/15 text-violet-200",
   },
+};
+
+const EMOTION_ACCENTS: Record<PrimaryEmotion, string> = {
+  happy: "border-emerald-500/45 bg-emerald-500/12 text-emerald-200",
+  in_flow: "border-teal-400/55 bg-teal-500/15 text-teal-200",
+  torn: "border-fuchsia-500/50 bg-fuchsia-500/12 text-fuchsia-200",
+  anxious: "border-rose-500/50 bg-rose-500/12 text-rose-200",
+  confused: "border-amber-500/50 bg-amber-500/12 text-amber-200",
+  sad: "border-sky-500/45 bg-sky-500/12 text-sky-200",
+  numb: "border-zinc-600/60 bg-zinc-800/70 text-zinc-300",
+};
+
+const DEFENSE_ACCENTS: Record<DefenseMechanismType, string> = {
+  none: "border-zinc-800 bg-zinc-950/70 text-zinc-500",
+  denial: "border-fuchsia-500/50 bg-fuchsia-500/12 text-fuchsia-200",
+  hyperfixation: "border-cyan-500/50 bg-cyan-500/12 text-cyan-200",
+  withdrawal: "border-sky-500/50 bg-sky-500/12 text-sky-200",
+  rebellion: "border-amber-500/55 bg-amber-500/15 text-amber-200",
 };
 
 interface MiniMeterProps {
@@ -195,9 +220,17 @@ export function MindInspector({
     regret,
     selfAwareness,
     emotionalInertia,
+    cognitiveState,
+    emotion,
+    defenseMechanism,
+    activeThought,
+    coreBeliefs,
+    plasticity,
+    relationships,
     hesitation,
     emotionalMemory,
     activeRationalization,
+    scheduledRegretSpikes,
     nodeMemory,
     delayedEffects,
     socialState,
@@ -218,14 +251,18 @@ export function MindInspector({
     allurePullActive,
     patternTensionActive,
     impulseForesight,
+    impulseCrashRisk,
     scoreGap,
     dissonanceActive,
+    somaticSample,
     somaticUnease,
     somaticWarmth,
   } = arbitration;
 
   const negativeHotspotsCount = emotionalMemory.filter((h) => h.valence < 0).length;
   const positiveHotspotsCount = emotionalMemory.filter((h) => h.valence > 0).length;
+  const topBelief = getTopCoreBelief(coreBeliefs);
+  const peerTrustSummary = summarizePeerTrust(relationships);
 
   const upbringingSpec = UPBRINGING_PROFILES[upbringing];
   const upbringingAccent = UPBRINGING_ACCENTS[upbringing];
@@ -402,15 +439,156 @@ export function MindInspector({
 
           {somaticUnease > 0.24 && (
             <span className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-rose-300">
-              SOMATIC UNEASE
+              UNEASE {Math.round(somaticUnease * 100)}%
             </span>
           )}
 
           {somaticWarmth > 0.24 && (
             <span className="rounded border border-teal-500/40 bg-teal-500/10 px-1.5 py-0.5 text-teal-300">
-              FLOW ANCHOR
+              ANCHOR {Math.round(somaticWarmth * 100)}%
             </span>
           )}
+
+          {scheduledRegretSpikes.length > 0 && (
+            <span
+              title={`Delayed regret armed after high-risk override (crashRisk ${scheduledRegretSpikes[0].crashRisk.toFixed(
+                2
+              )}) — fires when energy or dopamine drops`}
+              className="rounded border border-rose-400/50 bg-rose-500/15 px-1.5 py-0.5 text-rose-200"
+            >
+              REGRET ARMED ({scheduledRegretSpikes[0].crashRisk.toFixed(2)})
+            </span>
+          )}
+
+          <span
+            title={`Active Defense Mechanism: ${DEFENSE_LABELS[defenseMechanism.active]}${
+              defenseMechanism.active !== "none"
+                ? ` (${Math.round(defenseMechanism.intensity * 100)}%)`
+                : ""
+            } — ${defenseMechanism.reason}`}
+            className={`rounded border px-1.5 py-0.5 uppercase ${
+              DEFENSE_ACCENTS[defenseMechanism.active]
+            }`}
+          >
+            DEF: {DEFENSE_LABELS[defenseMechanism.active]}
+          </span>
+        </div>
+
+        {/* Derived Emotion, Active Thought, Top Core Belief & Peer Trust Strip */}
+        <div className="mt-1.5 space-y-1 border-t border-zinc-800/75 pt-1.5">
+          <div className="flex items-center gap-1.5">
+            <span
+              title={`Primary emotion: ${emotion.primary} (${emotion.intensity}/100)${
+                emotion.secondary ? ` · secondary: ${emotion.secondary}` : ""
+              }`}
+              className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider ${
+                EMOTION_ACCENTS[emotion.primary]
+              }`}
+            >
+              {EMOTION_LABELS[emotion.primary]} · {emotion.intensity}%
+            </span>
+            {emotion.secondary && (
+              <span className="shrink-0 rounded border border-zinc-800 bg-zinc-950/70 px-1 py-0.5 font-mono text-[8.5px] uppercase text-zinc-400">
+                +{EMOTION_LABELS[emotion.secondary]}
+              </span>
+            )}
+            <span className="min-w-0 truncate text-[10px] text-zinc-300">
+              {emotion.reason}
+            </span>
+          </div>
+          <div className="flex items-baseline gap-1.5 text-[9.5px] leading-snug text-zinc-400">
+            <span className="shrink-0 font-mono text-[8.5px] font-semibold uppercase tracking-wider text-zinc-500">
+              {cognitiveState === "hesitating"
+                ? "Deliberating"
+                : cognitiveState === "self_deception"
+                  ? "Self-Deception"
+                  : "Thought"}
+              :
+            </span>
+            <span
+              className={`truncate ${
+                cognitiveState === "self_deception"
+                  ? "italic text-fuchsia-200"
+                  : cognitiveState === "hesitating"
+                    ? "text-sky-200"
+                    : "text-zinc-300"
+              }`}
+              title={activeThought}
+            >
+              {activeThought}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-zinc-800/60 pt-1 text-[9.5px]">
+            <div
+              className="flex min-w-0 flex-1 items-center gap-1.5"
+              title={
+                coreBeliefs.length > 0
+                  ? `Active Core Self-Beliefs (${coreBeliefs.length}/3):\n${coreBeliefs
+                      .map((b) => `• "${b.statement}" (${Math.round(b.strength * 100)}%)`)
+                      .join("\n")}\nNeuroplasticity: Stress Sens ×${entity.stressSensitivity.toFixed(
+                      2
+                    )} (${plasticity.sensitivityDrift >= 0 ? "+" : ""}${plasticity.sensitivityDrift.toFixed(
+                      2
+                    )}), Flow ${plasticity.flowSeconds.toFixed(0)}s / Burnout ${plasticity.burnoutSeconds.toFixed(
+                      0
+                    )}s`
+                  : "No active core beliefs yet"
+              }
+            >
+              <span className="shrink-0 font-mono text-[8.5px] font-semibold uppercase tracking-wider text-zinc-500">
+                Belief:
+              </span>
+              {topBelief ? (
+                <span
+                  className={`truncate italic ${
+                    topBelief.valence > 0 ? "text-teal-200/90" : "text-amber-200/90"
+                  }`}
+                >
+                  &ldquo;{topBelief.statement}&rdquo;
+                </span>
+              ) : (
+                <span className="text-zinc-500">Forming...</span>
+              )}
+              {topBelief && (
+                <span className="shrink-0 font-mono text-[8.5px] tabular-nums text-zinc-500">
+                  {Math.round(topBelief.strength * 100)}%
+                  {coreBeliefs.length > 1 ? ` (+${coreBeliefs.length - 1})` : ""}
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1 font-mono text-[8.5px]">
+              <span className="uppercase tracking-wider text-zinc-500">
+                Trust:
+              </span>
+              {peerTrustSummary.entries.length === 0 ? (
+                <span className="text-zinc-600">none</span>
+              ) : (
+                peerTrustSummary.entries.slice(0, 3).map((rel) => (
+                  <span
+                    key={rel.peerId}
+                    title={`${rel.peerName ?? rel.peerId} · Trust ${
+                      rel.trust >= 0 ? "+" : ""
+                    }${rel.trust.toFixed(2)} · Fam ${Math.round(
+                      rel.familiarity * 100
+                    )}% · Comfort ${rel.comfortGiven.toFixed(
+                      1
+                    )} · Stress ${rel.stressCaused.toFixed(1)}`}
+                    className={`rounded border px-1 py-0.2 tabular-nums ${
+                      rel.trust >= 0.2
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                        : rel.trust <= -0.2
+                          ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                          : "border-zinc-800 bg-zinc-950/70 text-zinc-400"
+                    }`}
+                  >
+                    {rel.peerName ?? rel.peerId} {rel.trust >= 0 ? "+" : ""}
+                    {rel.trust.toFixed(2)}
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
         </div>
       </section>
 
@@ -700,15 +878,19 @@ export function MindInspector({
                     {rational.reason}
                   </p>
                   <div className="mt-1 flex items-center justify-between border-t border-zinc-800/70 pt-1 font-mono text-[8.5px] text-zinc-500">
-                    <span>2-Step E→{Math.round(rational.foresight.predictedEnergy)}%</span>
+                    <span title="3s 2-step projection: Energy / Stress / Tolerance">
+                      3s E{Math.round(rational.foresight.predictedEnergy)}·S
+                      {Math.round(rational.foresight.predictedStress)}·T
+                      {Math.round(rational.foresight.predictedTolerance)}
+                    </span>
                     <span
                       className={
-                        rational.foresight.predictedCrashRisk >= HIGH_CRASH_RISK_THRESHOLD
-                          ? "text-amber-300"
+                        rational.foresight.crashRisk > HIGH_CRASH_RISK_THRESHOLD
+                          ? "font-semibold text-amber-300"
                           : "text-emerald-400/80"
                       }
                     >
-                      Risk {Math.round(rational.foresight.predictedCrashRisk)}%
+                      Risk {rational.foresight.crashRisk.toFixed(2)}
                     </span>
                   </div>
                 </div>
@@ -785,15 +967,19 @@ export function MindInspector({
                     {impulse.reason}
                   </p>
                   <div className="mt-1 flex items-center justify-between border-t border-zinc-800/70 pt-1 font-mono text-[8.5px] text-zinc-500">
-                    <span>Proj E→{Math.round(impulseForesight.predictedEnergy)}%</span>
+                    <span title="3s 2-step projection: Energy / Stress / Tolerance">
+                      3s E{Math.round(impulseForesight.predictedEnergy)}·S
+                      {Math.round(impulseForesight.predictedStress)}·T
+                      {Math.round(impulseForesight.predictedTolerance)}
+                    </span>
                     <span
                       className={
-                        impulseForesight.predictedCrashRisk >= HIGH_CRASH_RISK_THRESHOLD
+                        impulseCrashRisk > HIGH_CRASH_RISK_THRESHOLD
                           ? "font-semibold text-rose-300"
                           : "text-zinc-400"
                       }
                     >
-                      Crash {Math.round(impulseForesight.predictedCrashRisk)}%
+                      Risk {impulseCrashRisk.toFixed(2)}
                     </span>
                   </div>
                 </div>
@@ -822,6 +1008,23 @@ export function MindInspector({
                   <span className="mr-0.5 font-mono text-[8.5px] font-semibold uppercase tracking-wider text-zinc-500">
                     Memory:
                   </span>
+                  {somaticSample.dominantMemory && (
+                    <span
+                      title={`Active nearby episodic marker (${somaticSample.dominantMemory.triggerType}) recorded at ${formatSimTime(
+                        somaticSample.dominantMemory.timestamp
+                      )}`}
+                      className={`rounded border px-1.5 py-0.2 font-mono text-[8.5px] ${
+                        somaticSample.dominantMemory.valence < 0
+                          ? "border-rose-400/50 bg-rose-500/15 text-rose-200"
+                          : "border-teal-400/50 bg-teal-500/15 text-teal-200"
+                      }`}
+                    >
+                      Near:{" "}
+                      {formatMemoryTriggerLabel(
+                        somaticSample.dominantMemory.triggerType
+                      )}
+                    </span>
+                  )}
                   {negativeHotspotsCount > 0 && (
                     <span
                       title="Spatial crash imprints causing somatic unease when returning to those areas"
@@ -896,7 +1099,11 @@ export function MindInspector({
                                     ? "border-fuchsia-400/45 bg-fuchsia-500/[0.09]"
                                     : entry.kind === "regret"
                                       ? "border-rose-500/45 bg-rose-500/[0.08]"
-                                      : entry.kind === "override"
+                                      : entry.kind === "defense"
+                                        ? "border-amber-400/45 bg-amber-500/[0.08]"
+                                        : entry.kind === "belief"
+                                          ? "border-cyan-400/45 bg-cyan-500/[0.08]"
+                                          : entry.kind === "override"
                                         ? entry.patternTension
                                           ? "border-amber-500/40 bg-amber-500/[0.07]"
                                           : "border-fuchsia-500/35 bg-fuchsia-500/[0.06]"
@@ -921,7 +1128,11 @@ export function MindInspector({
                                           ? "text-fuchsia-300"
                                           : entry.kind === "regret"
                                             ? "text-rose-300"
-                                            : entry.kind === "override"
+                                            : entry.kind === "defense"
+                                              ? "text-amber-300"
+                                              : entry.kind === "belief"
+                                                ? "text-cyan-300"
+                                                : entry.kind === "override"
                                               ? entry.patternTension
                                                 ? "text-amber-300"
                                                 : "text-fuchsia-300"
@@ -942,7 +1153,11 @@ export function MindInspector({
                                         ? "Rationalization"
                                         : entry.kind === "regret"
                                           ? "Crash & Regret"
-                                          : entry.kind === "override"
+                                          : entry.kind === "defense"
+                                            ? "Defense"
+                                            : entry.kind === "belief"
+                                              ? "Core Belief"
+                                              : entry.kind === "override"
                                             ? entry.patternTension
                                               ? "Upbringing Override"
                                               : "Override"

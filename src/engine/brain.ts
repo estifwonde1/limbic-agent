@@ -1,20 +1,44 @@
+import { computeBeliefModifiers } from "./beliefs";
+import {
+  HIGH_CRASH_RISK_THRESHOLD,
+  simulateActionForesight,
+  type ForesightSimulationInput,
+} from "./foresight";
+import {
+  formatMemoryTriggerLabel,
+  sampleSomaticField,
+} from "./memory";
+import { evaluateRelationalBias } from "./relationships";
 import type {
   ActionForesight,
   ActiveMind,
   ArbitrationResult,
+  CognitiveState,
+  CoreSelfBelief,
+  DefenseMechanismState,
+  DefenseMechanismType,
+  DelayedTriggerEffect,
   Drives,
-  EmotionalHotspot,
+  EmotionalMemory,
+  HesitationState,
   MindAction,
   MindDecision,
   NodeMemoryEntry,
   NodeType,
   PassionDomain,
+  RelationshipMemory,
+  ScheduledRegretSpike,
   SkillSet,
+  SocialState,
+  SomaticFieldSample,
   TuningParams,
   UpbringingArchetype,
   Vec2,
   WorldNode,
 } from "./types";
+
+export { HIGH_CRASH_RISK_THRESHOLD, sampleSomaticField, simulateActionForesight };
+export type { ForesightSimulationInput };
 
 export const DEFAULT_TUNING: TuningParams = {
   impulsivity: 1.0,
@@ -34,10 +58,195 @@ export const SOCIAL_PROXIMITY_RADIUS = 148;
 export const AVOIDANT_CROWD_RADIUS = 132;
 export const CHAOTIC_STRESS_PEER_THRESHOLD = 42;
 
-/** Rational vs. Impulse score gap within which hesitation micro-state triggers */
+/** Rational vs. Impulse score gap within which state enters 'hesitating' */
 export const HESITATION_SCORE_GAP = 12;
-/** Predicted crash risk threshold for cognitive dissonance & rationalizations */
-export const HIGH_CRASH_RISK_THRESHOLD = 46;
+/** Movement speed multiplier applied while entity is deliberating in 'hesitating' state */
+export const HESITATION_SPEED_MULTIPLIER = 0.28;
+
+export const DEFENSE_LABELS: Record<DefenseMechanismType, string> = {
+  none: "None",
+  denial: "Denial",
+  hyperfixation: "Hyperfixation",
+  withdrawal: "Withdrawal",
+  rebellion: "Rebellion",
+};
+
+export function createIdleDefenseState(): DefenseMechanismState {
+  return {
+    active: "none",
+    intensity: 0,
+    reason: "Defenses quiet — processing drives and feedback openly.",
+    persistence: 0,
+  };
+}
+
+/**
+ * Evaluates active psychological defense mechanisms triggered by upbringing and
+ * elevated stress, regret, crowding, or cognitive dissonance.
+ */
+export function evaluateDefenseMechanism(params: {
+  upbringing: UpbringingArchetype;
+  drives: Drives;
+  regret: number;
+  skills: SkillSet;
+  somaticSample: SomaticFieldSample;
+  socialState?: SocialState;
+  previousDefense?: DefenseMechanismState;
+  dt?: number;
+}): DefenseMechanismState {
+  const {
+    upbringing,
+    drives,
+    regret,
+    skills,
+    somaticSample,
+    socialState,
+    previousDefense,
+    dt = 0,
+  } = params;
+
+  const maxSkill = Math.max(skills.art, skills.science, skills.rhythm);
+  const isCrowded = socialState?.activeReaction === "crowded";
+  const nearbyPeers = socialState?.nearbyPeerCount ?? 0;
+
+  let candidate: DefenseMechanismType = "none";
+  let intensity = 0;
+  let reason = "Defenses quiet — processing drives and feedback openly.";
+
+  // 1. STRICT -> Rebellion (high pressure / boredom / regret triggers autonomy rebellion)
+  //    or Hyperfixation (pouring stress into practiced craft)
+  if (upbringing === "strict") {
+    const rebellionPressure =
+      drives.stress >= 46 ||
+      (drives.stress >= 36 && drives.boredom >= 46) ||
+      (regret >= 30 && drives.stress >= 38);
+
+    if (
+      rebellionPressure &&
+      (drives.boredom >= 40 || maxSkill < 24 || drives.stress >= 56)
+    ) {
+      candidate = "rebellion";
+      intensity = clamp(
+        (drives.stress - 32) / 52 + (drives.boredom > 40 ? 0.2 : 0) + regret / 160,
+        0.35,
+        1
+      );
+      reason =
+        "Strict pressure overload — rebelling against rational restraint to assert autonomy.";
+    } else if (maxSkill >= 20 && (drives.stress >= 44 || regret >= 24)) {
+      candidate = "hyperfixation";
+      intensity = clamp((drives.stress - 30) / 55 + regret / 130, 0.35, 1);
+      reason =
+        "Strict perfectionism channeling tension into obsessive craft focus.";
+    }
+  } else if (upbringing === "avoidant") {
+    // 2. AVOIDANT -> Withdrawal (under stress, crowding, regret, or somatic unease)
+    //    or Hyperfixation (solitary craft escape when uncrowded & skilled)
+    const withdrawalTrigger =
+      isCrowded ||
+      drives.stress >= 40 ||
+      regret >= 26 ||
+      somaticSample.unease >= 0.34;
+    if (withdrawalTrigger) {
+      if (
+        !isCrowded &&
+        nearbyPeers === 0 &&
+        maxSkill >= 26 &&
+        drives.stress >= 44 &&
+        drives.stress < 66 &&
+        regret < 35
+      ) {
+        candidate = "hyperfixation";
+        intensity = clamp((drives.stress - 32) / 52, 0.35, 0.9);
+        reason =
+          "Avoidant solo immersion — burying stress inside independent mastery.";
+      } else {
+        candidate = "withdrawal";
+        intensity = clamp(
+          (drives.stress - 28) / 54 +
+            (isCrowded ? 0.35 : 0) +
+            somaticSample.unease * 0.4 +
+            regret / 140,
+          0.38,
+          1
+        );
+        reason = isCrowded
+          ? "Avoidant withdrawal — crowding triggered protective social shutdown."
+          : "Avoidant withdrawal — detaching from peers and external pull under pressure.";
+      }
+    }
+  } else if (upbringing === "chaotic") {
+    // 3. CHAOTIC -> Denial (minimizing crash risk/regret under fallout & withdrawal)
+    //    or Rebellion if severely stressed & bored
+    const denialTrigger =
+      regret >= 24 ||
+      (drives.stress >= 46 && drives.tolerance >= 20) ||
+      (drives.stress >= 54 && somaticSample.unease >= 0.24);
+    if (denialTrigger) {
+      candidate = "denial";
+      intensity = clamp(
+        regret / 72 + (drives.stress - 34) / 64 + drives.tolerance / 140,
+        0.38,
+        1
+      );
+      reason =
+        "Chaotic denial — discounting crash warnings and regret to seek familiar relief.";
+    } else if (drives.stress >= 58 && drives.boredom >= 52) {
+      candidate = "rebellion";
+      intensity = clamp((drives.stress - 40) / 50, 0.35, 0.9);
+      reason =
+        "Turbulent restlessness — pushing back against calm restraint.";
+    }
+  } else {
+    // 4. SECURE -> Resilient, only activates defenses under sharp sustained overload
+    if (maxSkill >= 22 && (drives.stress >= 50 || regret >= 28)) {
+      candidate = "hyperfixation";
+      intensity = clamp((drives.stress - 36) / 52 + regret / 120, 0.35, 0.95);
+      reason =
+        "Channeling acute stress into intense craft focus to regain control.";
+    } else if (regret >= 44 && drives.tolerance >= 28) {
+      candidate = "denial";
+      intensity = clamp(regret / 85, 0.35, 0.85);
+      reason = "Temporary denial blunting heavy post-override regret.";
+    } else if (drives.stress >= 68 && nearbyPeers >= 2) {
+      candidate = "withdrawal";
+      intensity = clamp((drives.stress - 52) / 42, 0.35, 0.85);
+      reason = "Overwhelmed by stress — stepping back from peers to decompress.";
+    }
+  }
+
+  // Smooth persistence hysteresis so defenses hold for a few seconds instead of flickering
+  if (previousDefense && previousDefense.active !== "none") {
+    const nextPersistence = Math.max(0, previousDefense.persistence - dt);
+    const stressStillElevated = drives.stress >= 34 || regret >= 20 || isCrowded;
+    if (candidate === "none" && nextPersistence > 0 && stressStillElevated) {
+      return {
+        ...previousDefense,
+        intensity: clamp(previousDefense.intensity * (1 - 0.12 * dt), 0.25, 1),
+        persistence: nextPersistence,
+      };
+    }
+    if (candidate === previousDefense.active) {
+      return {
+        active: candidate,
+        intensity,
+        reason,
+        persistence: Math.max(nextPersistence, 3.2),
+      };
+    }
+  }
+
+  if (candidate !== "none") {
+    return {
+      active: candidate,
+      intensity,
+      reason,
+      persistence: 3.6,
+    };
+  }
+
+  return createIdleDefenseState();
+}
 
 export interface DomainSpec {
   id: PassionDomain;
@@ -235,362 +444,342 @@ export function normalize(v: Vec2): Vec2 {
   return { x: v.x / mag, y: v.y / mag };
 }
 
-export interface SomaticSample {
-  /** Net emotional valence [-1..1] at this point */
-  valence: number;
-  /** Somatic unease [0..1] from negative crash imprints */
-  unease: number;
-  /** Warm creative anchor pull [0..1] from positive Flow imprints */
-  warmth: number;
+export type SomaticSample = SomaticFieldSample;
+export type ProjectForesightInput = ForesightSimulationInput;
+export const projectActionForesight = simulateActionForesight;
+
+export interface HesitationStepResult {
+  hesitation: HesitationState;
+  started: boolean;
+  resolved: boolean;
 }
 
 /**
- * Samples the entity's spatial emotional memory hotspots at a world position.
- * Crash imprints create negative somatic unease; Flow states create warm creative anchors.
+ * Deliberation & Hesitation State Machine:
+ * When Rational and Impulse disagree and their scores fall within `HESITATION_SCORE_GAP` (12 pts),
+ * transitions the entity into 'hesitating' so it slows down and deliberates before committing.
  */
-export function sampleSomaticField(
-  pos: Vec2,
-  hotspots: EmotionalHotspot[]
-): SomaticSample {
-  if (hotspots.length === 0) {
-    return { valence: 0, unease: 0, warmth: 0 };
-  }
+export function stepHesitationState(params: {
+  current: HesitationState;
+  rational: MindDecision;
+  impulse: MindDecision;
+  scoreGap: number;
+  drives: Drives;
+  selfAwareness: number;
+  inFlowState: boolean;
+  dt: number;
+}): HesitationStepResult {
+  const {
+    current,
+    rational,
+    impulse,
+    scoreGap,
+    drives,
+    selfAwareness,
+    inFlowState,
+    dt,
+  } = params;
 
-  let unease = 0;
-  let warmth = 0;
+  const mindsConflict =
+    rational.action !== impulse.action ||
+    rational.targetNodeId !== impulse.targetNodeId;
+  const nextCooldown = Math.max(0, current.cooldown - dt);
 
-  for (const h of hotspots) {
-    if (h.intensity <= 0.02) continue;
-    const d = Math.hypot(pos.x - h.x, pos.y - h.y);
-    if (d >= h.radius) continue;
-    const falloff = Math.pow(1 - d / h.radius, 1.35);
-    const strength = falloff * h.intensity * Math.abs(h.valence);
-    if (h.valence < 0) {
-      unease += strength;
-    } else if (h.valence > 0) {
-      warmth += strength;
+  if (current.active) {
+    const remaining = current.remaining - dt;
+    const phase = current.phase + dt * 11.5;
+
+    const shouldCommitNow =
+      remaining <= 0 ||
+      !mindsConflict ||
+      scoreGap > HESITATION_SCORE_GAP + 10 ||
+      drives.energy < 14;
+
+    if (shouldCommitNow) {
+      return {
+        hesitation: {
+          active: false,
+          remaining: 0,
+          duration: current.duration,
+          cooldown: 3.4,
+          phase,
+          scoreGap,
+        },
+        started: false,
+        resolved: true,
+      };
     }
+
+    return {
+      hesitation: {
+        active: true,
+        remaining,
+        duration: current.duration,
+        cooldown: 0,
+        phase,
+        scoreGap,
+      },
+      started: false,
+      resolved: false,
+    };
   }
 
-  const clampedUnease = clamp(unease, 0, 1);
-  const clampedWarmth = clamp(warmth, 0, 1);
+  if (
+    mindsConflict &&
+    scoreGap <= HESITATION_SCORE_GAP &&
+    nextCooldown <= 0 &&
+    Math.max(rational.score, impulse.score) >= 22 &&
+    !inFlowState &&
+    drives.energy >= 14
+  ) {
+    const duration = clamp(1.1 + (selfAwareness / 100) * 0.65, 1.05, 1.75);
+    return {
+      hesitation: {
+        active: true,
+        remaining: duration,
+        duration,
+        cooldown: 0,
+        phase: 0,
+        scoreGap,
+      },
+      started: true,
+      resolved: false,
+    };
+  }
+
   return {
-    valence: clamp(clampedWarmth - clampedUnease, -1, 1),
-    unease: clampedUnease,
-    warmth: clampedWarmth,
+    hesitation: {
+      ...current,
+      active: false,
+      remaining: 0,
+      cooldown: nextCooldown,
+      scoreGap,
+    },
+    started: false,
+    resolved: false,
   };
 }
 
-export interface ProjectForesightInput {
+/**
+ * Schedules a delayed regret spike when Impulse overrides Rationality despite crashRisk > 0.6.
+ * The spike remains armed until the short-term rush fades and energy or dopamine drops.
+ */
+export function createScheduledRegretSpike(params: {
+  id: string;
   action: MindAction;
-  entityPos: Vec2;
-  targetPosition: Vec2 | null;
-  targetNode: WorldNode | null;
-  targetDomain?: PassionDomain | null;
+  sourceLabel: string;
+  rationalization: string;
+  crashRisk: number;
   drives: Drives;
-  nodeMemory: Record<string, NodeMemoryEntry>;
-  skills: SkillSet;
-  emotionalMemory: EmotionalHotspot[];
-  stressSensitivity: number;
-  dopamineEfficiency: number;
+  selfAwareness: number;
+  origin: Vec2;
+  timestamp: number;
+}): ScheduledRegretSpike {
+  const awarenessScale = 0.65 + clamp(params.selfAwareness, 0, 100) / 140;
+  const riskExcess = clamp(params.crashRisk - HIGH_CRASH_RISK_THRESHOLD, 0, 0.4);
+  const regretAmount = clamp(
+    (14 + riskExcess * 45 + params.crashRisk * 10) * awarenessScale,
+    10,
+    42
+  );
+  const stressRipple = clamp(4 + params.crashRisk * 8, 4, 14);
+
+  return {
+    id: params.id,
+    sourceAction: params.action,
+    sourceLabel: params.sourceLabel,
+    rationalization: params.rationalization,
+    crashRisk: clamp(params.crashRisk, 0, 1),
+    baselineEnergy: params.drives.energy,
+    baselineDopamine: params.drives.dopamine,
+    minDelay: 1.8,
+    remainingTime: 13.5,
+    regretAmount,
+    stressRipple,
+    originX: params.origin.x,
+    originY: params.origin.y,
+    createdAt: params.timestamp,
+  };
+}
+
+export interface RegretSpikeTrigger {
+  spike: ScheduledRegretSpike;
+  dropReason: string;
 }
 
 /**
- * 2-Step Mental Foresight:
- * Projects Step 1 (approaching & performing the action) and Step 2 (rebound,
- * delayed fallout, tolerance withdrawal, or Flow stabilization) to estimate
- * predictedEnergy and predictedCrashRisk.
+ * Evaluates armed delayed regret spikes each tick.
+ * Once `minDelay` passes, any drop in energy or dopamine (or acute stress crash)
+ * detonates the scheduled regret spike.
  */
-export function projectActionForesight(
-  input: ProjectForesightInput
-): ActionForesight {
+export function stepScheduledRegretSpikes(
+  spikes: ScheduledRegretSpike[],
+  drives: Drives,
+  dt: number
+): {
+  remaining: ScheduledRegretSpike[];
+  triggered: RegretSpikeTrigger[];
+} {
+  if (spikes.length === 0) {
+    return { remaining: spikes, triggered: [] };
+  }
+
+  const remaining: ScheduledRegretSpike[] = [];
+  const triggered: RegretSpikeTrigger[] = [];
+
+  for (const spike of spikes) {
+    const nextMinDelay = Math.max(0, spike.minDelay - dt);
+    const nextRemaining = spike.remainingTime - dt;
+
+    // Track peak dopamine reached right after the override (e.g. cheap DA spike)
+    // so the subsequent comedown triggers regret reliably!
+    const peakDopamine = Math.max(spike.baselineDopamine, drives.dopamine);
+    const updated: ScheduledRegretSpike = {
+      ...spike,
+      minDelay: nextMinDelay,
+      remainingTime: nextRemaining,
+      baselineDopamine: nextMinDelay > 0 ? peakDopamine : spike.baselineDopamine,
+    };
+
+    if (nextRemaining <= 0) {
+      continue;
+    }
+
+    if (nextMinDelay <= 0) {
+      const dopamineDrop = updated.baselineDopamine - drives.dopamine;
+      const energyDrop = updated.baselineEnergy - drives.energy;
+      const dopamineDropped = dopamineDrop >= 7.5 || drives.dopamine <= 32;
+      const energyDropped = energyDrop >= 6.0 || drives.energy <= 30;
+      const stressCrashed = drives.stress >= 72;
+
+      if (dopamineDropped || energyDropped || stressCrashed) {
+        let dropReason: string;
+        if (dopamineDropped && energyDropped) {
+          dropReason = `energy (${Math.round(drives.energy)}%) & dopamine (${Math.round(
+            drives.dopamine
+          )}%) both dropped`;
+        } else if (dopamineDropped) {
+          dropReason = `dopamine crashed to ${Math.round(drives.dopamine)}%`;
+        } else if (energyDropped) {
+          dropReason = `energy dropped to ${Math.round(drives.energy)}%`;
+        } else {
+          dropReason = `stress spiked to ${Math.round(drives.stress)}%`;
+        }
+        triggered.push({ spike: updated, dropReason });
+        continue;
+      }
+    }
+
+    remaining.push(updated);
+  }
+
+  return { remaining, triggered };
+}
+
+/**
+ * Generates a concise internal thought summarizing the entity's active deliberation,
+ * self-deception rationalization, memory trigger, or focused intention.
+ */
+export function buildActiveThought(params: {
+  cognitiveState: CognitiveState;
+  rational: MindDecision;
+  impulse: MindDecision;
+  rationalization: string | null;
+  scoreGap: number;
+  impulseCrashRisk: number;
+  patternTensionActive: boolean;
+  tensionNodeLabel: string | null;
+  somaticSample: SomaticFieldSample;
+  flowActive: boolean;
+  flowDomain: PassionDomain | null;
+  defenseMechanism?: DefenseMechanismState;
+}): string {
   const {
-    action,
-    entityPos,
-    targetPosition,
-    targetNode,
-    targetDomain,
-    drives,
-    nodeMemory,
-    skills,
-    emotionalMemory,
-    stressSensitivity,
-    dopamineEfficiency,
-  } = input;
+    cognitiveState,
+    rational,
+    impulse,
+    rationalization,
+    scoreGap,
+    impulseCrashRisk,
+    patternTensionActive,
+    tensionNodeLabel,
+    somaticSample,
+    flowActive,
+    flowDomain,
+    defenseMechanism,
+  } = params;
 
-  const dist = targetPosition ? distance(entityPos, targetPosition) : 0;
-  const travelEnergy = clamp((dist / 100) * 2.3, 0, 14);
-  const somatic = targetPosition
-    ? sampleSomaticField(targetPosition, emotionalMemory)
-    : { valence: 0, unease: 0, warmth: 0 };
+  if (cognitiveState === "hesitating") {
+    const ratLabel = formatActionLabel(rational.action, rational.targetDomain);
+    const impLabel = formatActionLabel(impulse.action, impulse.targetDomain);
+    return `Torn (±${Math.round(scoreGap)}): ${ratLabel} vs. ${impLabel} — pausing to weigh ${Math.round(
+      impulseCrashRisk * 100
+    )}% crash risk.`;
+  }
 
-  switch (action) {
-    case "rest":
-    case "seek_recharge": {
-      const predictedEnergy = clamp(
-        drives.energy - travelEnergy * 0.45 + 24,
-        0,
-        100
-      );
-      const predictedStress = clamp(
-        drives.stress - 16 + somatic.unease * 8,
-        0,
-        100
-      );
-      const predictedCrashRisk = clamp(
-        5 +
-          somatic.unease * 22 +
-          (drives.energy < 18 ? 14 : 0) -
-          somatic.warmth * 6,
-        0,
-        100
-      );
-      return {
-        predictedEnergy,
-        predictedStress,
-        predictedCrashRisk,
-        summary: "Restores stamina & eases withdrawal",
-      };
+  if (cognitiveState === "self_deception" && rationalization) {
+    return defenseMechanism?.active === "denial"
+      ? `[Denial] ${rationalization}`
+      : rationalization;
+  }
+
+  if (defenseMechanism && defenseMechanism.active !== "none") {
+    if (defenseMechanism.active === "rebellion") {
+      return `[Rebellion] Pushing back against rational rules — asserting autonomy via ${formatActionLabel(
+        impulse.action,
+        impulse.targetDomain
+      )}.`;
     }
-
-    case "seek_reward":
-    case "consume_reward": {
-      // Step 1: fast DA spike (-5.5 energy, +15 tolerance, -7 willpower)
-      // Step 2: tolerance pushes expected DA higher -> withdrawal rebound & energy dip
-      const nextTolerance = clamp(drives.tolerance + 15.5, 0, 100);
-      const predictedEnergy = clamp(
-        drives.energy - travelEnergy - 11.5 - (nextTolerance > 34 ? 6.5 : 0),
-        0,
-        100
-      );
-      const reboundStress =
-        (nextTolerance > 16 ? (nextTolerance - 12) * 0.52 : 9) *
-        stressSensitivity;
-      const predictedStress = clamp(
-        drives.stress - 5 + reboundStress + somatic.unease * 14,
-        0,
-        100
-      );
-      const predictedCrashRisk = clamp(
-        26 +
-          (100 - predictedEnergy) * 0.42 +
-          nextTolerance * 0.48 +
-          drives.stress * 0.26 +
-          (1 - dopamineEfficiency) * 22 +
-          somatic.unease * 18,
-        0,
-        100
-      );
-      return {
-        predictedEnergy,
-        predictedStress,
-        predictedCrashRisk,
-        summary:
-          predictedCrashRisk >= HIGH_CRASH_RISK_THRESHOLD
-            ? "Step-2 tolerance rebound & energy crash"
-            : "Brief spike followed by tolerance dip",
-      };
+    if (defenseMechanism.active === "withdrawal") {
+      return `[Withdrawal] Guard up — pulling back from peers and noise to self-protect.`;
     }
-
-    case "seek_chaotic":
-    case "engage_chaotic": {
-      const mem = targetNode ? nodeMemory[targetNode.id] : undefined;
-      const knownTrap = Boolean(mem?.flaggedAsTrap);
-      const priorHit = (mem?.painfulContacts ?? 0) > 0;
-
-      // Step 1 feels mildly soothing; Step 2 brings delayed stress & energy fallout
-      const step2EnergyDrop = knownTrap ? 17.5 : priorHit ? 12.5 : 6.5;
-      const step2StressJump =
-        (knownTrap ? 24 : priorHit ? 15 : 6) * stressSensitivity;
-
-      const predictedEnergy = clamp(
-        drives.energy - travelEnergy - step2EnergyDrop,
-        0,
-        100
-      );
-      const predictedStress = clamp(
-        drives.stress + step2StressJump + somatic.unease * 18,
-        0,
-        100
-      );
-      const predictedCrashRisk = clamp(
-        (knownTrap ? 62 : priorHit ? 44 : 22) +
-          (100 - predictedEnergy) * 0.34 +
-          drives.stress * 0.28 +
-          somatic.unease * 28,
-        0,
-        100
-      );
-      return {
-        predictedEnergy,
-        predictedStress,
-        predictedCrashRisk,
-        summary: knownTrap
-          ? "Known trap: delayed stress & energy crash"
-          : priorHit
-            ? "Prior hit: likely delayed fallout spike"
-            : somatic.unease > 0.22
-              ? "Somatic unease lingering in this area"
-              : "Uncertain allure with fallout risk",
-      };
-    }
-
-    case "seek_domain":
-    case "practice_domain": {
-      const domain =
-        targetDomain ??
-        (targetNode && isPassionDomain(targetNode.type)
-          ? targetNode.type
-          : null);
-      const skill = domain ? skills[domain] : 0;
-
-      if (skill >= SKILL_FLOW_THRESHOLD) {
-        const predictedEnergy = clamp(
-          drives.energy - travelEnergy * 0.6 - 4.5,
-          0,
-          100
-        );
-        const predictedStress = clamp(
-          drives.stress - 11 - somatic.warmth * 6 + somatic.unease * 8,
-          0,
-          100
-        );
-        const predictedCrashRisk = clamp(
-          8 +
-            Math.max(0, 34 - predictedEnergy) * 1.35 +
-            somatic.unease * 16 -
-            somatic.warmth * 8,
-          0,
-          100
-        );
-        return {
-          predictedEnergy,
-          predictedStress,
-          predictedCrashRisk,
-          summary:
-            somatic.warmth > 0.25
-              ? "Warm Flow anchor: clean DA & calm focus"
-              : "Clean Flow: lowers stress, builds mastery",
-        };
-      }
-
-      if (skill < SKILL_FRUSTRATION_THRESHOLD) {
-        const predictedEnergy = clamp(
-          drives.energy - travelEnergy * 0.7 - 7.5,
-          0,
-          100
-        );
-        const predictedStress = clamp(
-          drives.stress + 10 * stressSensitivity + somatic.unease * 10,
-          0,
-          100
-        );
-        const predictedCrashRisk = clamp(
-          16 +
-            Math.max(0, predictedStress - 54) * 0.65 +
-            Math.max(0, 36 - predictedEnergy) * 1.15 +
-            somatic.unease * 15,
-          0,
-          100
-        );
-        return {
-          predictedEnergy,
-          predictedStress,
-          predictedCrashRisk,
-          summary: "Early learning friction before mastery clicks",
-        };
-      }
-
-      const predictedEnergy = clamp(
-        drives.energy - travelEnergy * 0.65 - 6.0,
-        0,
-        100
-      );
-      const predictedStress = clamp(
-        drives.stress - 3 + somatic.unease * 8 - somatic.warmth * 4,
-        0,
-        100
-      );
-      const predictedCrashRisk = clamp(
-        11 +
-          Math.max(0, 34 - predictedEnergy) * 1.2 +
-          somatic.unease * 14 -
-          somatic.warmth * 6,
-        0,
-        100
-      );
-      return {
-        predictedEnergy,
-        predictedStress,
-        predictedCrashRisk,
-        summary: "Steady skill climb toward Flow State",
-      };
-    }
-
-    case "avoid_trap":
-    case "social_drift": {
-      const predictedEnergy = clamp(drives.energy - 4.5, 0, 100);
-      const predictedStress = clamp(drives.stress - 10, 0, 100);
-      const predictedCrashRisk = clamp(
-        9 + Math.max(0, 28 - predictedEnergy) * 1.1,
-        0,
-        100
-      );
-      return {
-        predictedEnergy,
-        predictedStress,
-        predictedCrashRisk,
-        summary: "Creates safety buffer from stress source",
-      };
-    }
-
-    case "social_seek": {
-      const predictedEnergy = clamp(drives.energy - travelEnergy - 6.5, 0, 100);
-      const predictedStress = clamp(
-        drives.stress + 14 * stressSensitivity + somatic.unease * 12,
-        0,
-        100
-      );
-      const predictedCrashRisk = clamp(
-        44 +
-          drives.stress * 0.36 +
-          (100 - predictedEnergy) * 0.28 +
-          somatic.unease * 16,
-        0,
-        100
-      );
-      return {
-        predictedEnergy,
-        predictedStress,
-        predictedCrashRisk,
-        summary: "High-stress peer contagion risk",
-      };
-    }
-
-    case "wander":
-    default: {
-      const predictedEnergy = clamp(drives.energy - 4.5, 0, 100);
-      const predictedStress = clamp(
-        drives.stress - 2 + somatic.unease * 10 - somatic.warmth * 4,
-        0,
-        100
-      );
-      const predictedCrashRisk = clamp(
-        10 + Math.max(0, 32 - predictedEnergy) * 1.25 + somatic.unease * 20,
-        0,
-        100
-      );
-      return {
-        predictedEnergy,
-        predictedStress,
-        predictedCrashRisk,
-        summary:
-          somatic.unease > 0.25
-            ? "Area carries uneasy crash memory"
-            : "Low-risk ambient exploration",
-      };
+    if (defenseMechanism.active === "hyperfixation") {
+      return `[Hyperfixation] Shutting out stress by locking onto ${formatActionLabel(
+        rational.action,
+        rational.targetDomain
+      )}.`;
     }
   }
+
+  if (cognitiveState === "in_flow" && flowActive && flowDomain) {
+    const spec = DOMAIN_SPECS[flowDomain];
+    return somaticSample.warmth > 0.25
+      ? `Anchored in ${spec.flowLabel} — clean focus, noise fading out.`
+      : `In ${spec.flowLabel} — steady rhythm, zero urge to chase shortcuts.`;
+  }
+
+  if (cognitiveState === "impulse_override") {
+    if (patternTensionActive && tensionNodeLabel) {
+      return `Knows ${tensionNodeLabel} is a trap, yet familiar pull is taking over.`;
+    }
+    return `Impulse taking lead: ${impulse.reason}`;
+  }
+
+  if (somaticSample.unease >= 0.26 && somaticSample.nearestNegative) {
+    const trig = formatMemoryTriggerLabel(
+      somaticSample.nearestNegative.triggerType
+    );
+    return `Somatic unease (${trig}) — steering cautiously toward ${formatActionLabel(
+      rational.action,
+      rational.targetDomain
+    )}.`;
+  }
+
+  if (patternTensionActive && tensionNodeLabel) {
+    return `Resisting pull toward trap ${tensionNodeLabel}; choosing ${formatActionLabel(
+      rational.action,
+      rational.targetDomain
+    )}.`;
+  }
+
+  if (somaticSample.warmth >= 0.26) {
+    return `Recalling a warm Flow anchor here — continuing ${formatActionLabel(
+      rational.action,
+      rational.targetDomain
+    )}.`;
+  }
+
+  return rational.reason;
 }
 
 /**
@@ -1193,10 +1382,13 @@ function evaluateBestDomainNode(
   upbringing: UpbringingArchetype,
   previousRationalAction: MindAction,
   previousTargetNodeId: string | null,
-  emotionalMemory: EmotionalHotspot[],
-  selfAwareness: number
+  emotionalMemory: EmotionalMemory[],
+  selfAwareness: number,
+  coreBeliefs: CoreSelfBelief[] = [],
+  defenseMechanism: DefenseMechanismState = createIdleDefenseState()
 ): DomainEvaluation | null {
   const profile = UPBRINGING_PROFILES[upbringing];
+  const beliefMods = computeBeliefModifiers(coreBeliefs, drives);
   let best: DomainEvaluation | null = null;
 
   for (const node of nodes) {
@@ -1272,19 +1464,32 @@ function evaluateBestDomainNode(
           : 7
         : 0;
 
-    // Severe fatigue damps domain practice so Recharge wins
+    // Severe fatigue damps domain practice so Recharge wins (softened during Hyperfixation!)
     const energyScale =
-      drives.energy < 24
-        ? 0.25
-        : drives.energy < 38
-          ? 0.65
-          : 1.0;
+      defenseMechanism.active === "hyperfixation"
+        ? drives.energy < 18
+          ? 0.45
+          : 1.0
+        : drives.energy < 24
+          ? 0.25
+          : drives.energy < 38
+            ? 0.65
+            : 1.0;
+
+    // Core belief ("Effort in X quiets the noise") & Hyperfixation defense boost domain focus
+    const beliefDomainBonus = beliefMods.domainAffinityBonus[domain] * 11.5;
+    const hyperfixationBonus =
+      defenseMechanism.active === "hyperfixation" && skill >= 16
+        ? 18 * defenseMechanism.intensity
+        : 0;
 
     const rawScore =
       (curiosityPull +
         masteryPull +
         practiceHysteresis +
-        somaticBonus -
+        somaticBonus +
+        beliefDomainBonus +
+        hyperfixationBonus -
         trapPenalty -
         somaticUneasePenalty) *
       distFactor *
@@ -1331,10 +1536,17 @@ export function evaluateRationalMind(
   previousRationalAction: MindAction,
   previousTargetNodeId: string | null,
   tuning: TuningParams = DEFAULT_TUNING,
-  emotionalMemory: EmotionalHotspot[] = [],
+  emotionalMemory: EmotionalMemory[] = [],
   selfAwareness = 45,
   stressSensitivity = UPBRINGING_PROFILES[upbringing].stressSensitivity,
-  dopamineEfficiency = computeDopamineEfficiency(drives.tolerance)
+  dopamineEfficiency = computeDopamineEfficiency(drives.tolerance),
+  delayedEffects: DelayedTriggerEffect[] = [],
+  currentTime?: number,
+  peers: PeerSnapshot[] = [],
+  relationships: Record<string, RelationshipMemory> = {},
+  coreBeliefs: CoreSelfBelief[] = [],
+  defenseMechanism: DefenseMechanismState = createIdleDefenseState(),
+  regret = 0
 ): {
   decision: MindDecision;
   restUtility: number;
@@ -1353,15 +1565,22 @@ export function evaluateRationalMind(
   );
 
   // Higher self-awareness makes Rational Mind weight 2-step foresight more strongly
-  const foresightWeight = 0.55 + clamp(selfAwareness, 0, 100) * 0.0075;
+  // Denial defense slightly discounts foresight vigilance
+  const denialDiscount =
+    defenseMechanism.active === "denial" ? 1 - defenseMechanism.intensity * 0.28 : 1.0;
+  const foresightWeight =
+    (0.55 + clamp(selfAwareness, 0, 100) * 0.0075) * denialDiscount;
+
+  const beliefMods = computeBeliefModifiers(coreBeliefs, drives);
 
   const projectFor = (
     action: MindAction,
     targetPosition: Vec2 | null,
     targetNode: WorldNode | null,
-    targetDomain?: PassionDomain | null
+    targetDomain?: PassionDomain | null,
+    targetPeerTrust = 0
   ): ActionForesight =>
-    projectActionForesight({
+    simulateActionForesight({
       action,
       entityPos,
       targetPosition,
@@ -1373,6 +1592,10 @@ export function evaluateRationalMind(
       emotionalMemory,
       stressSensitivity,
       dopamineEfficiency,
+      delayedEffects,
+      currentTime,
+      coreBeliefs,
+      targetPeerTrust,
     });
 
   // 1. Learned Trap Avoidance
@@ -1413,7 +1636,15 @@ export function evaluateRationalMind(
         : 0;
 
     const effectiveRestScore = clamp(
-      restUtility + restHysteresis + somaticRecoveryBoost,
+      restUtility +
+        restHysteresis +
+        somaticRecoveryBoost +
+        (defenseMechanism.active === "withdrawal"
+          ? 9 * defenseMechanism.intensity
+          : 0) -
+        (defenseMechanism.active === "hyperfixation" && drives.energy > 24
+          ? 12 * defenseMechanism.intensity
+          : 0),
       0,
       98
     );
@@ -1456,7 +1687,9 @@ export function evaluateRationalMind(
     previousRationalAction,
     previousTargetNodeId,
     emotionalMemory,
-    selfAwareness
+    selfAwareness,
+    coreBeliefs,
+    defenseMechanism
   );
 
   let domainDecision: MindDecision | null = null;
@@ -1471,10 +1704,10 @@ export function evaluateRationalMind(
       bestDomain.domain
     );
 
-    // 2-step foresight check: if practicing risks a burnout crash, soften priority
+    // 2-step 3-second foresight check: soften domain priority if crashRisk (0..1) is elevated
     const crashRiskPenalty =
-      foresight.predictedCrashRisk > 42
-        ? (foresight.predictedCrashRisk - 42) * 0.28 * foresightWeight
+      foresight.crashRisk > 0.38
+        ? (foresight.crashRisk - 0.38) * 32 * foresightWeight
         : 0;
     const adjustedDomainScore = clamp(
       bestDomain.score - crashRiskPenalty,
@@ -1540,15 +1773,15 @@ export function evaluateRationalMind(
     const action: MindAction = insideReward ? "consume_reward" : "seek_reward";
     const foresight = projectFor(action, bestReward.position, bestReward);
     const crashRiskPenalty =
-      foresight.predictedCrashRisk > 35
-        ? (foresight.predictedCrashRisk - 35) * 0.35 * foresightWeight
+      foresight.crashRisk > 0.32
+        ? (foresight.crashRisk - 0.32) * 35 * foresightWeight
         : 0;
     const rewardScore = clamp(
       28 + (drives.boredom - 55) * 0.35 - crashRiskPenalty,
       16,
       44
     );
-    if (foresight.predictedCrashRisk < HIGH_CRASH_RISK_THRESHOLD) {
+    if (foresight.crashRisk <= HIGH_CRASH_RISK_THRESHOLD) {
       healthyRewardDecision = {
         action,
         targetNodeId: bestReward.id,
@@ -1560,6 +1793,60 @@ export function evaluateRationalMind(
     }
   }
 
+  // 4b. Relational Memory & Trust: seek trusted co-regulating peer OR avoid distrusted stress-triggering peer
+  const relBias = evaluateRelationalBias({
+    entityPos,
+    peers,
+    relationships,
+    drives,
+    regret,
+    upbringing,
+    defenseMechanism: defenseMechanism.active,
+    socialTrustBeliefBias: beliefMods.socialTrustBias,
+    worldWidth,
+    worldHeight,
+  });
+
+  let trustedPeerDecision: MindDecision | null = null;
+  if (relBias.bestTrustedPeer && relBias.bestTrustedPeer.approachScore >= 24) {
+    const { peer, memory, approachScore } = relBias.bestTrustedPeer;
+    const foresight = projectFor(
+      "social_seek",
+      peer.position,
+      null,
+      null,
+      memory.trust
+    );
+    trustedPeerDecision = {
+      action: "social_seek",
+      targetNodeId: null,
+      targetPeerId: peer.id,
+      targetPosition: peer.position,
+      score: approachScore,
+      reason: `Seeking trusted peer ${peer.name} (+${memory.trust.toFixed(
+        2
+      )} trust) for co-regulation.`,
+      foresight,
+    };
+  }
+
+  let distrustedAvoidDecision: MindDecision | null = null;
+  if (relBias.mostDistrustedPeer && relBias.mostDistrustedPeer.avoidScore >= 40) {
+    const { peer, memory, avoidScore, escapeTarget } =
+      relBias.mostDistrustedPeer;
+    distrustedAvoidDecision = {
+      action: "social_drift",
+      targetNodeId: null,
+      targetPeerId: peer.id,
+      targetPosition: escapeTarget,
+      score: avoidScore,
+      reason: `Relational memory: avoiding ${peer.name} (${memory.trust.toFixed(
+        2
+      )} trust, triggered past stress).`,
+      foresight: projectFor("social_drift", escapeTarget, null),
+    };
+  }
+
   // Pick highest-priority Rational decision
   let chosenRational: MindDecision;
 
@@ -1567,7 +1854,8 @@ export function evaluateRationalMind(
     inKnownTrapZone &&
     escape.activeTrap &&
     trapEscapeScore >= (rechargeDecision?.score ?? 0) &&
-    trapEscapeScore >= (domainDecision?.score ?? 0)
+    trapEscapeScore >= (domainDecision?.score ?? 0) &&
+    trapEscapeScore >= (distrustedAvoidDecision?.score ?? 0)
   ) {
     const mem = nodeMemory[escape.activeTrap.id];
     const hits = mem?.painfulContacts ?? 2;
@@ -1580,16 +1868,30 @@ export function evaluateRationalMind(
       foresight: projectFor("avoid_trap", escape.target, escape.activeTrap),
     };
   } else if (
+    distrustedAvoidDecision &&
+    distrustedAvoidDecision.score >= (rechargeDecision?.score ?? 0) &&
+    distrustedAvoidDecision.score >= (domainDecision?.score ?? 0) &&
+    distrustedAvoidDecision.score >= (trustedPeerDecision?.score ?? 0)
+  ) {
+    chosenRational = distrustedAvoidDecision;
+  } else if (
     domainDecision &&
     domainDecision.score >= (rechargeDecision?.score ?? 0) &&
+    domainDecision.score >= (trustedPeerDecision?.score ?? 0) &&
     domainDecision.score >= (healthyRewardDecision?.score ?? 0)
   ) {
     chosenRational = domainDecision;
   } else if (
     rechargeDecision &&
+    rechargeDecision.score >= (trustedPeerDecision?.score ?? 0) &&
     rechargeDecision.score >= (healthyRewardDecision?.score ?? 0)
   ) {
     chosenRational = rechargeDecision;
+  } else if (
+    trustedPeerDecision &&
+    trustedPeerDecision.score >= (healthyRewardDecision?.score ?? 0)
+  ) {
+    chosenRational = trustedPeerDecision;
   } else if (healthyRewardDecision) {
     chosenRational = healthyRewardDecision;
   } else if (drives.energy < 38) {
@@ -1675,11 +1977,16 @@ export function evaluateImpulseMind(
   worldHeight: number,
   tuning: TuningParams = DEFAULT_TUNING,
   skills: SkillSet = { art: 0, science: 0, rhythm: 0 },
-  emotionalMemory: EmotionalHotspot[] = [],
+  emotionalMemory: EmotionalMemory[] = [],
   regret = 0,
   selfAwareness = 45,
   emotionalInertia = 0,
-  stressSensitivity = UPBRINGING_PROFILES[upbringing].stressSensitivity
+  stressSensitivity = UPBRINGING_PROFILES[upbringing].stressSensitivity,
+  delayedEffects: DelayedTriggerEffect[] = [],
+  currentTime?: number,
+  coreBeliefs: CoreSelfBelief[] = [],
+  defenseMechanism: DefenseMechanismState = createIdleDefenseState(),
+  relationships: Record<string, RelationshipMemory> = {}
 ): {
   decision: MindDecision;
   cue: CueTemptation;
@@ -1692,20 +1999,40 @@ export function evaluateImpulseMind(
   );
   const chaoticNodes = nodes.filter((n) => n.type === "chaotic");
 
-  // Flow State & positive emotional inertia calm impulsive cravings
+  // Flow State, positive emotional inertia, and hyperfixation calm impulsive cravings
   const flowCalmFactor = flowActive ? 0.56 : 1.0;
   const positiveInertiaCalm =
     emotionalInertia > 0 ? clamp(1 - emotionalInertia * 0.16, 0.82, 1) : 1.0;
-  // Post-crash regret temporarily softens impulsive reward/chaotic urges (stronger with self-awareness)
+  const defenseImpulseScale =
+    defenseMechanism.active === "rebellion"
+      ? 1 + 0.24 * defenseMechanism.intensity
+      : defenseMechanism.active === "withdrawal"
+        ? 1 - 0.18 * defenseMechanism.intensity
+        : defenseMechanism.active === "hyperfixation"
+          ? 1 - 0.25 * defenseMechanism.intensity
+          : 1.0;
+  const rebellionBoost =
+    defenseMechanism.active === "rebellion"
+      ? 14 * defenseMechanism.intensity
+      : 0;
+  // Post-crash regret temporarily softens impulsive reward/chaotic urges — blunted during Denial!
+  const denialRegretDiscount =
+    defenseMechanism.active === "denial"
+      ? 1 - 0.65 * defenseMechanism.intensity
+      : 1.0;
   const regretBrake =
-    regret * 0.16 * (0.55 + clamp(selfAwareness, 0, 100) / 140);
+    regret *
+    0.16 *
+    (0.55 + clamp(selfAwareness, 0, 100) / 140) *
+    denialRegretDiscount;
 
   const projectFor = (
     action: MindAction,
     targetPosition: Vec2 | null,
-    targetNode: WorldNode | null
+    targetNode: WorldNode | null,
+    targetPeerTrust = 0
   ): ActionForesight =>
-    projectActionForesight({
+    simulateActionForesight({
       action,
       entityPos,
       targetPosition,
@@ -1716,6 +2043,10 @@ export function evaluateImpulseMind(
       emotionalMemory,
       stressSensitivity,
       dopamineEfficiency: neuro.dopamineEfficiency,
+      delayedEffects,
+      currentTime,
+      coreBeliefs,
+      targetPeerTrust,
     });
 
   const candidates: Array<{
@@ -1754,14 +2085,19 @@ export function evaluateImpulseMind(
     // Somatic unease around a scarred crash zone dampens approach slightly for non-chaotic minds
     const nodeSomatic = sampleSomaticField(node.position, emotionalMemory);
     const somaticRecoil =
-      upbringing === "chaotic"
+      (upbringing === "chaotic"
         ? nodeSomatic.unease * 4
-        : nodeSomatic.unease * 12;
+        : nodeSomatic.unease * 12) * denialRegretDiscount;
 
     const urgeScore = clamp(
-      (bestChaotic.urgeScore + negativeInertiaBoost - regretBrake - somaticRecoil) *
+      (bestChaotic.urgeScore +
+        negativeInertiaBoost +
+        rebellionBoost -
+        regretBrake -
+        somaticRecoil) *
         flowCalmFactor *
-        positiveInertiaCalm,
+        positiveInertiaCalm *
+        defenseImpulseScale,
       0,
       100
     );
@@ -1854,19 +2190,22 @@ export function evaluateImpulseMind(
     const rewardCooldownFactor = bestReward.cooldown > 0 ? 0.62 : 1.0;
     const rewardExhaustionDamp = drives.energy < 22 ? 0.58 : 1.0;
     const urgeScore = clamp(
-      rawBase *
+      (rawBase + rebellionBoost) *
         tuning.impulsivity *
         cue.multiplier *
         rewardCooldownFactor *
         rewardExhaustionDamp *
         flowCalmFactor *
-        positiveInertiaCalm,
+        positiveInertiaCalm *
+        defenseImpulseScale,
       8,
       100
     );
 
     let reason: string;
-    if (frustrationActive && urgeScore >= 40) {
+    if (defenseMechanism.active === "rebellion" && urgeScore >= 44) {
+      reason = `Rebellion defense: defying rational discipline by chasing ${bestReward.label} to assert autonomy.`;
+    } else if (frustrationActive && urgeScore >= 40) {
       reason = `Learning frustration (<20 skill) — tempted to quit and relapse into Cheap Dopamine at ${bestReward.label}.`;
     } else if (cue.active && cue.multiplier >= 1.45) {
       reason = `Cue temptation (×${cue.multiplier.toFixed(1)}) — proximity to ${bestReward.label} spikes craving.`;
@@ -1906,9 +2245,12 @@ export function evaluateImpulseMind(
     });
   }
 
-  // Candidate C: Social Upbringing Impulses
-  // 1. Avoidant: gains stress when crowded and drifts away from nearby peers
-  if (upbringing === "avoidant" && peers.length > 0) {
+  // Candidate C: Social Upbringing, Relational Memory & Withdrawal Defense Impulses
+  // 1. Avoidant crowding OR active 'withdrawal' defense: drifts away from nearby peers
+  if (
+    (upbringing === "avoidant" || defenseMechanism.active === "withdrawal") &&
+    peers.length > 0
+  ) {
     const crowd = computeCrowdDriftTarget(
       entityPos,
       peers,
@@ -1921,11 +2263,19 @@ export function evaluateImpulseMind(
         0,
         1
       );
+      const withdrawalExtra =
+        defenseMechanism.active === "withdrawal"
+          ? 16 * defenseMechanism.intensity
+          : 0;
       const driftScore = clamp(
-        (42 + crowd.crowdCount * 16 + proximityUrgency * 22 + drives.stress * 0.28) *
+        (42 +
+          crowd.crowdCount * 16 +
+          proximityUrgency * 22 +
+          drives.stress * 0.28 +
+          withdrawalExtra) *
           tuning.impulsivity,
         30,
-        94
+        96
       );
       candidates.push({
         cue: noCue,
@@ -1936,17 +2286,27 @@ export function evaluateImpulseMind(
           targetNodeId: null,
           targetPosition: crowd.target,
           score: driftScore,
-          reason: `Avoidant crowding (${crowd.crowdCount} nearby ${
-            crowd.crowdCount === 1 ? "peer" : "peers"
-          }) — stress climbing, drifting away for space.`,
+          reason:
+            defenseMechanism.active === "withdrawal"
+              ? `Withdrawal defense: pulling away from ${crowd.crowdCount} nearby ${
+                  crowd.crowdCount === 1 ? "peer" : "peers"
+                } to self-protect.`
+              : `Avoidant crowding (${crowd.crowdCount} nearby ${
+                  crowd.crowdCount === 1 ? "peer" : "peers"
+                }) — stress climbing, drifting away for space.`,
           foresight: projectFor("social_drift", crowd.target, null),
         },
       });
     }
   }
 
-  // 2. Chaotic: drawn toward high-stress peers
-  if (upbringing === "chaotic" && peers.length > 0 && !flowActive) {
+  // 2. Chaotic: drawn toward high-stress peers (blocked during withdrawal defense)
+  if (
+    upbringing === "chaotic" &&
+    defenseMechanism.active !== "withdrawal" &&
+    peers.length > 0 &&
+    !flowActive
+  ) {
     let bestPeer: PeerSnapshot | null = null;
     let bestPeerScore = 0;
 
@@ -1955,11 +2315,14 @@ export function evaluateImpulseMind(
       const d = distance(entityPos, peer.position);
       if (d > 380 || d < 32) continue;
       const hab = habituation[peer.id] ?? 0;
+      const rel = relationships[peer.id];
+      const trustBrake = rel && rel.trust < -0.35 ? 0.72 : 1.0;
       const proximity = clamp(1 - d / 380, 0.2, 1);
       const peerPull = clamp(
         ((peer.stress - 32) * 0.92 + drives.stress * 0.25) *
           proximity *
           (1 - hab * 0.35) *
+          trustBrake *
           tuning.impulsivity,
         0,
         92
@@ -1971,6 +2334,7 @@ export function evaluateImpulseMind(
     }
 
     if (bestPeer && bestPeerScore >= 32) {
+      const peerTrust = relationships[bestPeer.id]?.trust ?? 0;
       candidates.push({
         cue: noCue,
         allureActive: true,
@@ -1984,7 +2348,7 @@ export function evaluateImpulseMind(
           reason: `Chaotic contagion: drawn toward high-stress peer ${bestPeer.name} (${Math.round(
             bestPeer.stress
           )}% stress).`,
-          foresight: projectFor("social_seek", bestPeer.position, null),
+          foresight: projectFor("social_seek", bestPeer.position, null, peerTrust),
         },
       });
     }
@@ -2087,15 +2451,24 @@ export interface ArbitrateInput {
   regret?: number;
   selfAwareness?: number;
   emotionalInertia?: number;
-  emotionalMemory?: EmotionalHotspot[];
+  emotionalMemory?: EmotionalMemory[];
+  delayedEffects?: DelayedTriggerEffect[];
+  currentTime?: number;
   hesitating?: boolean;
+  hesitationOnCooldown?: boolean;
   overrideCount?: number;
   stressSensitivity?: number;
+  relationships?: Record<string, RelationshipMemory>;
+  coreBeliefs?: CoreSelfBelief[];
+  socialState?: SocialState;
+  previousDefense?: DefenseMechanismState;
+  dt?: number;
 }
 
 /**
- * Arbitrates between the Rational Mind (2-step foresight, hindsight, somatic memory, Flow)
- * and Emotional Impulse Mind (upbringing conditioning, cheap dopamine relapse, social impulses).
+ * Arbitrates between the Rational Mind (2-step 3s foresight, hindsight, somatic memory, relational trust, Flow)
+ * and Emotional Impulse Mind (upbringing conditioning, defense mechanisms, cheap dopamine relapse, social impulses).
+ * Resolves deliberation ('hesitating' within 12 pts) and high-risk self-deception (crashRisk > 0.6).
  */
 export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
   const {
@@ -2121,9 +2494,17 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     selfAwareness = UPBRINGING_PROFILES[upbringing].baselineSelfAwareness,
     emotionalInertia = 0,
     emotionalMemory = [],
+    delayedEffects = [],
+    currentTime,
     hesitating = false,
+    hesitationOnCooldown = false,
     overrideCount = 0,
     stressSensitivity = UPBRINGING_PROFILES[upbringing].stressSensitivity,
+    relationships = {},
+    coreBeliefs = [],
+    socialState,
+    previousDefense,
+    dt = 0,
   } = input;
 
   const neuro = evaluateNeuroState(
@@ -2135,7 +2516,22 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     tuning
   );
 
-  const somatic = sampleSomaticField(entityPos, emotionalMemory);
+  const somaticSample = sampleSomaticField(
+    entityPos,
+    emotionalMemory,
+    currentTime
+  );
+
+  const defenseMechanism = evaluateDefenseMechanism({
+    upbringing,
+    drives,
+    regret,
+    skills,
+    somaticSample,
+    socialState,
+    previousDefense,
+    dt,
+  });
 
   const {
     decision: rawRational,
@@ -2162,7 +2558,14 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     emotionalMemory,
     selfAwareness,
     stressSensitivity,
-    neuro.dopamineEfficiency
+    neuro.dopamineEfficiency,
+    delayedEffects,
+    currentTime,
+    peers,
+    relationships,
+    coreBeliefs,
+    defenseMechanism,
+    regret
   );
 
   const {
@@ -2190,7 +2593,12 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     regret,
     selfAwareness,
     emotionalInertia,
-    stressSensitivity
+    stressSensitivity,
+    delayedEffects,
+    currentTime,
+    coreBeliefs,
+    defenseMechanism,
+    relationships
   );
 
   const isChaoticImpulse =
@@ -2233,15 +2641,29 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
   const awarenessControlBonus = (selfAwareness - 40) * 0.14;
   const inertiaControlShift = emotionalInertia * 6.5;
   const regretCautionBonus =
-    regret > 30 && (patternTensionActive || impulse.foresight.predictedCrashRisk >= HIGH_CRASH_RISK_THRESHOLD)
+    defenseMechanism.active !== "denial" &&
+    regret > 30 &&
+    (patternTensionActive ||
+      impulse.foresight.crashRisk > HIGH_CRASH_RISK_THRESHOLD)
       ? (regret - 30) * 0.1
       : 0;
+
+  // Rebellion defense intentionally lowers executive restraint so strict entities assert autonomy
+  const defenseWillpowerShift =
+    defenseMechanism.active === "rebellion"
+      ? -14 * defenseMechanism.intensity
+      : defenseMechanism.active === "denial"
+        ? -7 * defenseMechanism.intensity
+        : defenseMechanism.active === "hyperfixation"
+          ? 8 * defenseMechanism.intensity
+          : 0;
 
   const effectiveWillpower = clamp(
     neuro.effectiveWillpower +
       awarenessControlBonus +
       inertiaControlShift +
-      regretCautionBonus,
+      regretCautionBonus +
+      defenseWillpowerShift,
     5,
     95
   );
@@ -2268,8 +2690,13 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
 
   const scoreGap = Math.abs(rational.score - impulse.score);
   const impulseForesight = impulse.foresight;
+  const impulseCrashRisk = impulseForesight.crashRisk;
+  const crashRisk = chosen.foresight.crashRisk;
+
+  // High-risk self-deception: Impulse overrides Rationality despite crashRisk > 0.6
   const dissonanceActive =
-    isOverride && impulseForesight.predictedCrashRisk >= HIGH_CRASH_RISK_THRESHOLD;
+    isOverride && impulseCrashRisk > HIGH_CRASH_RISK_THRESHOLD;
+  const shouldScheduleRegret = dissonanceActive;
   const rationalization = dissonanceActive
     ? generateRationalization({
         impulse,
@@ -2285,6 +2712,44 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
 
   const effectiveFlowActive = !isOverride && flowActive;
   const effectiveFrustrationActive = !isOverride && frustrationActive;
+
+  // Deliberation: set state to 'hesitating' when Rational & Impulse scores are within 12 pts
+  const isHesitating =
+    hesitating ||
+    (!hesitationOnCooldown &&
+      mindsConflict &&
+      scoreGap <= HESITATION_SCORE_GAP &&
+      Math.max(rational.score, impulse.score) >= 22 &&
+      !effectiveFlowActive &&
+      drives.energy >= 14);
+
+  const cognitiveState: CognitiveState = isHesitating
+    ? "hesitating"
+    : dissonanceActive
+      ? "self_deception"
+      : isOverride
+        ? "impulse_override"
+        : effectiveFlowActive
+          ? "in_flow"
+          : "rational";
+
+  const movementSpeedMultiplier =
+    cognitiveState === "hesitating" ? HESITATION_SPEED_MULTIPLIER : 1.0;
+
+  const thought = buildActiveThought({
+    cognitiveState,
+    rational,
+    impulse,
+    rationalization,
+    scoreGap,
+    impulseCrashRisk,
+    patternTensionActive,
+    tensionNodeLabel,
+    somaticSample,
+    flowActive: effectiveFlowActive,
+    flowDomain: effectiveFlowActive ? flowDomain : null,
+    defenseMechanism,
+  });
 
   return {
     rational,
@@ -2310,13 +2775,21 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     flowDomain: effectiveFlowActive ? flowDomain : null,
     frustrationActive: effectiveFrustrationActive,
     impulseForesight,
+    crashRisk,
+    impulseCrashRisk,
     scoreGap,
-    hesitating,
+    cognitiveState,
+    movementSpeedMultiplier,
+    hesitating: isHesitating,
     dissonanceActive,
+    shouldScheduleRegret,
     rationalization,
-    somaticValence: somatic.valence,
-    somaticUnease: somatic.unease,
-    somaticWarmth: somatic.warmth,
+    thought,
+    defenseMechanism,
+    somaticSample,
+    somaticValence: somaticSample.valence,
+    somaticUnease: somaticSample.unease,
+    somaticWarmth: somaticSample.warmth,
   };
 }
 

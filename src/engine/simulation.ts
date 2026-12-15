@@ -1,17 +1,27 @@
 import {
+  createInitialCoreBeliefs,
+  createInitialPlasticityHistory,
+  recordBeliefEvent,
+  stepNeuroplasticityAndBeliefs,
+} from "./beliefs";
+import {
   arbitrateMinds,
   AVOIDANT_CROWD_RADIUS,
+  buildActiveThought,
   CHAOTIC_STRESS_PEER_THRESHOLD,
   clamp,
+  createIdleDefenseState,
+  createScheduledRegretSpike,
   DEFAULT_TUNING,
   DEFAULT_UPBRINGING,
+  DEFENSE_LABELS,
   distance,
   DOMAIN_SPECS,
   formatActionLabel,
   generateHiddenAffinities,
   getCorePassion,
   getDominantPassion,
-  HESITATION_SCORE_GAP,
+  HESITATION_SPEED_MULTIPLIER,
   HIGH_CRASH_RISK_THRESHOLD,
   isPassionDomain,
   normalize,
@@ -19,22 +29,37 @@ import {
   SKILL_FLOW_THRESHOLD,
   SKILL_FRUSTRATION_THRESHOLD,
   SOCIAL_PROXIMITY_RADIUS,
+  stepHesitationState,
+  stepScheduledRegretSpikes,
   UPBRINGING_PROFILES,
   type PeerSnapshot,
 } from "./brain";
+import { appraiseEmotion } from "./emotion";
+import {
+  createEmotionalMemory,
+  decayEmotionalMemories,
+  recordEmotionalMemory,
+  sampleSomaticField,
+} from "./memory";
+import {
+  decayRelationshipMemories,
+  updateRelationshipMemory,
+} from "./relationships";
 import type {
   ActiveMind,
   DecisionLogEntry,
   DecisionLogKind,
+  DefenseMechanismType,
   Drives,
-  EmotionalHotspot,
   Entity,
   FeedbackPulse,
   HesitationState,
+  MemoryTriggerType,
   MindAction,
   NodeMemoryEntry,
   NodeType,
   PassionDomain,
+  RelationshipMemory,
   SimulationConfig,
   SimulationState,
   SocialLink,
@@ -126,6 +151,9 @@ interface EntityRuntimeTracker {
   lastCrashRegretTime: number;
   lastRationalizationLogTime: number;
   lastLoggedRationalization: string | null;
+  lastScheduledRegretTime: number;
+  lastLoggedDefense: DefenseMechanismType;
+  lastDefenseLogTime: number;
   wasInFlow: boolean;
   trailSampleAccum: number;
 }
@@ -151,6 +179,9 @@ function createEmptyTracker(): EntityRuntimeTracker {
     lastCrashRegretTime: -15,
     lastRationalizationLogTime: -10,
     lastLoggedRationalization: null,
+    lastScheduledRegretTime: -10,
+    lastLoggedDefense: "none",
+    lastDefenseLogTime: -10,
     wasInFlow: false,
     trailSampleAccum: 0,
   };
@@ -252,6 +283,21 @@ export class AutonomousSimulation {
     const skills = { art: 0, science: 0, rhythm: 0 };
     const affinities = generateHiddenAffinities(upbringing, this.random);
     const wanderTarget = this.pickWanderTarget(position);
+    const initialBeliefs = createInitialCoreBeliefs(
+      upbringing,
+      this.state?.time ?? 0
+    );
+    const initialPlasticity = createInitialPlasticityHistory(
+      spec.baselineSelfAwareness,
+      spec.stressSensitivity
+    );
+    const initialSocialState = {
+      activeReaction: null,
+      nearbyPeerCount: 0,
+      nearestPeerId: null,
+      stressDeltaPerSec: 0,
+      label: null,
+    };
 
     const arbitration = arbitrateMinds({
       entityPos: position,
@@ -276,9 +322,35 @@ export class AutonomousSimulation {
       selfAwareness: spec.baselineSelfAwareness,
       emotionalInertia: 0,
       emotionalMemory: [],
+      delayedEffects: [],
+      currentTime: this.state?.time ?? 0,
       hesitating: false,
+      hesitationOnCooldown: false,
       overrideCount: 0,
       stressSensitivity: spec.stressSensitivity,
+      relationships: {},
+      coreBeliefs: initialBeliefs,
+      socialState: initialSocialState,
+      previousDefense: createIdleDefenseState(),
+    });
+
+    const initialEmotion = appraiseEmotion({
+      drives,
+      arbitration,
+      somaticSample: arbitration.somaticSample,
+      nodeMemory: {},
+      delayedEffects: [],
+      scheduledRegretSpikes: [],
+      socialState: initialSocialState,
+      regret: 0,
+      selfAwareness: spec.baselineSelfAwareness,
+      emotionalInertia: 0,
+      corePassion: null,
+      skills,
+      upbringing,
+      coreBeliefs: initialBeliefs,
+      defenseMechanism: arbitration.defenseMechanism,
+      relationships: {},
     });
 
     const entity: Entity = {
@@ -302,9 +374,17 @@ export class AutonomousSimulation {
       regret: 0,
       selfAwareness: spec.baselineSelfAwareness,
       emotionalInertia: 0,
+      cognitiveState: arbitration.cognitiveState,
+      emotion: initialEmotion,
+      defenseMechanism: arbitration.defenseMechanism,
+      activeThought: arbitration.thought,
+      coreBeliefs: initialBeliefs,
+      plasticity: initialPlasticity,
+      relationships: {},
       hesitation: createIdleHesitation(),
       emotionalMemory: [],
       activeRationalization: null,
+      scheduledRegretSpikes: [],
       pendingDissonanceRisk: 0,
       pendingDissonanceTimer: 0,
       pendingDissonanceLabel: null,
@@ -313,13 +393,7 @@ export class AutonomousSimulation {
       nodeMemory: {},
       habituation: {},
       delayedEffects: [],
-      socialState: {
-        activeReaction: null,
-        nearbyPeerCount: 0,
-        nearestPeerId: null,
-        stressDeltaPerSec: 0,
-        label: null,
-      },
+      socialState: initialSocialState,
       decisionLog: [],
       wanderTarget,
       timeSinceLastReward: 5,
@@ -428,9 +502,37 @@ export class AutonomousSimulation {
       selfAwareness: entity.selfAwareness,
       emotionalInertia: entity.emotionalInertia,
       emotionalMemory: entity.emotionalMemory,
+      delayedEffects: entity.delayedEffects,
+      currentTime: this.state.time,
       hesitating: entity.hesitation.active,
+      hesitationOnCooldown: entity.hesitation.cooldown > 0,
       overrideCount: entity.overrideCount,
       stressSensitivity: entity.stressSensitivity,
+      relationships: entity.relationships,
+      coreBeliefs: entity.coreBeliefs,
+      socialState: entity.socialState,
+      previousDefense: entity.defenseMechanism,
+    });
+    entity.cognitiveState = entity.arbitration.cognitiveState;
+    entity.defenseMechanism = entity.arbitration.defenseMechanism;
+    entity.activeThought = entity.arbitration.thought;
+    entity.emotion = appraiseEmotion({
+      drives: entity.drives,
+      arbitration: entity.arbitration,
+      somaticSample: entity.arbitration.somaticSample,
+      nodeMemory: entity.nodeMemory,
+      delayedEffects: entity.delayedEffects,
+      scheduledRegretSpikes: entity.scheduledRegretSpikes,
+      socialState: entity.socialState,
+      regret: entity.regret,
+      selfAwareness: entity.selfAwareness,
+      emotionalInertia: entity.emotionalInertia,
+      corePassion: entity.corePassion,
+      skills: entity.skills,
+      upbringing: entity.upbringing,
+      coreBeliefs: entity.coreBeliefs,
+      defenseMechanism: entity.defenseMechanism,
+      relationships: entity.relationships,
     });
 
     const tracker = this.getTracker(entity.id);
@@ -468,6 +570,10 @@ export class AutonomousSimulation {
     if (idx === -1) return false;
     this.state.entities.splice(idx, 1);
     this.trackers.delete(entityId);
+    for (const remaining of this.state.entities) {
+      delete remaining.relationships[entityId];
+      delete remaining.habituation[entityId];
+    }
     if (this.state.selectedEntityId === entityId) {
       this.state.selectedEntityId = this.state.entities[0]?.id ?? "";
     }
@@ -525,6 +631,11 @@ export class AutonomousSimulation {
       10,
       100
     );
+    entity.plasticity.initialStressSensitivity = spec.stressSensitivity;
+    entity.plasticity.initialSelfAwareness = spec.baselineSelfAwareness;
+    entity.plasticity.baselineSelfAwareness = entity.selfAwareness;
+    entity.plasticity.awarenessDrift = 0;
+    entity.plasticity.sensitivityDrift = 0;
     entity.affinities = generateHiddenAffinities(upbringing, this.random);
 
     const peers = this.buildPeerSnapshots(entity.id);
@@ -551,9 +662,38 @@ export class AutonomousSimulation {
       selfAwareness: entity.selfAwareness,
       emotionalInertia: entity.emotionalInertia,
       emotionalMemory: entity.emotionalMemory,
+      delayedEffects: entity.delayedEffects,
+      currentTime: this.state.time,
       hesitating: entity.hesitation.active,
+      hesitationOnCooldown: entity.hesitation.cooldown > 0,
       overrideCount: entity.overrideCount,
       stressSensitivity: entity.stressSensitivity,
+      relationships: entity.relationships,
+      coreBeliefs: entity.coreBeliefs,
+      socialState: entity.socialState,
+      previousDefense: entity.defenseMechanism,
+    });
+    entity.cognitiveState = entity.arbitration.cognitiveState;
+    entity.defenseMechanism = entity.arbitration.defenseMechanism;
+    entity.activeThought = entity.arbitration.thought;
+    entity.emotion = appraiseEmotion({
+      drives: entity.drives,
+      arbitration: entity.arbitration,
+      somaticSample: entity.arbitration.somaticSample,
+      nodeMemory: entity.nodeMemory,
+      delayedEffects: entity.delayedEffects,
+      scheduledRegretSpikes: entity.scheduledRegretSpikes,
+      socialState: entity.socialState,
+      regret: entity.regret,
+      selfAwareness: entity.selfAwareness,
+      emotionalInertia: entity.emotionalInertia,
+      corePassion: entity.corePassion,
+      skills: entity.skills,
+      upbringing: entity.upbringing,
+      coreBeliefs: entity.coreBeliefs,
+      defenseMechanism: entity.defenseMechanism,
+      relationships: entity.relationships,
+      previousEmotion: entity.emotion.primary,
     });
 
     this.addPulse(
@@ -742,6 +882,10 @@ export class AutonomousSimulation {
         for (const [id, entry] of Object.entries(e.nodeMemory)) {
           clonedMemory[id] = { ...entry };
         }
+        const clonedRelationships: Record<string, RelationshipMemory> = {};
+        for (const [peerId, rel] of Object.entries(e.relationships)) {
+          clonedRelationships[peerId] = { ...rel };
+        }
         return {
           ...e,
           position: { ...e.position },
@@ -753,20 +897,58 @@ export class AutonomousSimulation {
             ...e.arbitration,
             rational: {
               ...e.arbitration.rational,
-              foresight: { ...e.arbitration.rational.foresight },
+              foresight: {
+                ...e.arbitration.rational.foresight,
+                step1: { ...e.arbitration.rational.foresight.step1 },
+                step2: { ...e.arbitration.rational.foresight.step2 },
+              },
             },
             impulse: {
               ...e.arbitration.impulse,
-              foresight: { ...e.arbitration.impulse.foresight },
+              foresight: {
+                ...e.arbitration.impulse.foresight,
+                step1: { ...e.arbitration.impulse.foresight.step1 },
+                step2: { ...e.arbitration.impulse.foresight.step2 },
+              },
             },
             chosen: {
               ...e.arbitration.chosen,
-              foresight: { ...e.arbitration.chosen.foresight },
+              foresight: {
+                ...e.arbitration.chosen.foresight,
+                step1: { ...e.arbitration.chosen.foresight.step1 },
+                step2: { ...e.arbitration.chosen.foresight.step2 },
+              },
             },
-            impulseForesight: { ...e.arbitration.impulseForesight },
+            impulseForesight: {
+              ...e.arbitration.impulseForesight,
+              step1: { ...e.arbitration.impulseForesight.step1 },
+              step2: { ...e.arbitration.impulseForesight.step2 },
+            },
+            defenseMechanism: { ...e.arbitration.defenseMechanism },
+            somaticSample: {
+              ...e.arbitration.somaticSample,
+              dominantMemory: e.arbitration.somaticSample.dominantMemory
+                ? { ...e.arbitration.somaticSample.dominantMemory }
+                : null,
+              nearestNegative: e.arbitration.somaticSample.nearestNegative
+                ? { ...e.arbitration.somaticSample.nearestNegative }
+                : null,
+              nearestPositive: e.arbitration.somaticSample.nearestPositive
+                ? { ...e.arbitration.somaticSample.nearestPositive }
+                : null,
+            },
           },
+          emotion: {
+            ...e.emotion,
+            scores: { ...e.emotion.scores },
+          },
+          defenseMechanism: { ...e.defenseMechanism },
+          coreBeliefs: e.coreBeliefs.map((b) => ({ ...b })),
+          plasticity: { ...e.plasticity },
+          relationships: clonedRelationships,
           hesitation: { ...e.hesitation },
           emotionalMemory: e.emotionalMemory.map((h) => ({ ...h })),
+          scheduledRegretSpikes: e.scheduledRegretSpikes.map((s) => ({ ...s })),
           nodeMemory: clonedMemory,
           habituation: { ...e.habituation },
           delayedEffects: e.delayedEffects.map((d) => ({ ...d })),
@@ -890,6 +1072,8 @@ export class AutonomousSimulation {
       return;
     }
 
+    const existingPeerIds = new Set(entities.map((e) => e.id));
+
     for (let i = 0; i < entities.length; i++) {
       const a = entities[i];
       let nearestDist = Infinity;
@@ -901,6 +1085,7 @@ export class AutonomousSimulation {
       let isCrowdedAvoidant = false;
       let drawnToStressPeer = false;
       let feltContagion = false;
+      const nearbyPeerIds = new Set<string>();
 
       for (let j = 0; j < entities.length; j++) {
         if (i === j) continue;
@@ -909,6 +1094,7 @@ export class AutonomousSimulation {
         if (d > SOCIAL_PROXIMITY_RADIUS) continue;
 
         nearbyCount += 1;
+        nearbyPeerIds.add(b.id);
         if (d < nearestDist) {
           nearestDist = d;
           nearestId = b.id;
@@ -919,10 +1105,14 @@ export class AutonomousSimulation {
         const prevHab = a.habituation[b.id] ?? 0;
         a.habituation[b.id] = clamp(prevHab + 0.12 * prox * dt, 0, 1);
 
+        let peerStressCaused = 0;
+        let peerComfortGiven = 0;
+
         // 1. Secure Co-Regulation: 'secure' peer lowers nearby entity's stress
         if (b.upbringing === "secure") {
           const soothe = 7.8 * prox;
           stressRate -= soothe;
+          peerComfortGiven += soothe * dt;
           a.drives.willpower = clamp(
             a.drives.willpower + 1.8 * prox * dt,
             0,
@@ -946,6 +1136,7 @@ export class AutonomousSimulation {
           const crowdProx = clamp(1 - d / AVOIDANT_CROWD_RADIUS, 0.15, 1);
           const crowdStress = 6.2 * crowdProx * a.stressSensitivity;
           stressRate += crowdStress;
+          peerStressCaused += crowdStress * dt;
           isCrowdedAvoidant = true;
           links.push({
             fromId: a.id,
@@ -962,7 +1153,9 @@ export class AutonomousSimulation {
         ) {
           drawnToStressPeer = true;
           if (b.upbringing !== "secure") {
-            stressRate += 3.6 * prox * a.stressSensitivity;
+            const pullStress = 3.6 * prox * a.stressSensitivity;
+            stressRate += pullStress;
+            peerStressCaused += pullStress * dt;
           }
           links.push({
             fromId: a.id,
@@ -977,7 +1170,9 @@ export class AutonomousSimulation {
           d < 105
         ) {
           // General mild stress contagion between close non-secure peers
-          stressRate += 2.6 * prox * a.stressSensitivity;
+          const contagionStress = 2.6 * prox * a.stressSensitivity;
+          stressRate += contagionStress;
+          peerStressCaused += contagionStress * dt;
           feltContagion = true;
           if (i < j) {
             links.push({
@@ -988,7 +1183,27 @@ export class AutonomousSimulation {
             });
           }
         }
+
+        // 4. Update per-peer Relational Memory & Trust
+        a.relationships[b.id] = updateRelationshipMemory(a.relationships[b.id], {
+          peerId: b.id,
+          peerName: b.name,
+          proximity: prox,
+          stressCausedDelta: peerStressCaused,
+          comfortGivenDelta: peerComfortGiven,
+          peerInFlow: b.inFlowState,
+          upbringing: a.upbringing,
+          dt,
+          timestamp: this.state.time,
+        });
       }
+
+      a.relationships = decayRelationshipMemories(
+        a.relationships,
+        existingPeerIds,
+        nearbyPeerIds,
+        dt
+      );
 
       if (stressRate !== 0) {
         a.drives.stress = clamp(a.drives.stress + stressRate * dt, 0, 100);
@@ -1107,84 +1322,159 @@ export class AutonomousSimulation {
       selfAwareness: entity.selfAwareness,
       emotionalInertia: entity.emotionalInertia,
       emotionalMemory: entity.emotionalMemory,
+      delayedEffects: entity.delayedEffects,
+      currentTime: this.state.time,
       hesitating: entity.hesitation.active,
+      hesitationOnCooldown: entity.hesitation.cooldown > 0,
       overrideCount: entity.overrideCount,
       stressSensitivity: entity.stressSensitivity,
+      relationships: entity.relationships,
+      coreBeliefs: entity.coreBeliefs,
+      socialState: entity.socialState,
+      previousDefense: entity.defenseMechanism,
+      dt,
     });
     entity.arbitration = arbitration;
+    entity.defenseMechanism = arbitration.defenseMechanism;
     entity.inFlowState = arbitration.flowActive;
     entity.flowDomain = arbitration.flowDomain;
     entity.frustrated = arbitration.frustrationActive;
 
-    // 3b. Hesitation micro-state when Rational and Impulse scores are close (within 12 pts)
-    const mindsConflict =
-      arbitration.rational.action !== arbitration.impulse.action ||
-      arbitration.rational.targetNodeId !== arbitration.impulse.targetNodeId;
-    entity.hesitation.cooldown = Math.max(0, entity.hesitation.cooldown - dt);
-
-    if (entity.hesitation.active) {
-      entity.hesitation.remaining -= dt;
-      entity.hesitation.phase += dt * 11.5;
-      entity.hesitation.scoreGap = arbitration.scoreGap;
-
-      const shouldCommitNow =
-        entity.hesitation.remaining <= 0 ||
-        !mindsConflict ||
-        arbitration.scoreGap > HESITATION_SCORE_GAP + 10 ||
-        drives.energy < 14;
-
-      if (shouldCommitNow) {
-        entity.hesitation.active = false;
-        entity.hesitation.remaining = 0;
-        entity.hesitation.cooldown = 3.6;
-      }
-    } else if (
-      mindsConflict &&
-      arbitration.scoreGap <= HESITATION_SCORE_GAP &&
-      entity.hesitation.cooldown <= 0 &&
-      Math.max(arbitration.rational.score, arbitration.impulse.score) >= 24 &&
-      !entity.inFlowState
+    // Log defense mechanism transitions cleanly
+    if (
+      entity.defenseMechanism.active !== tracker.lastLoggedDefense &&
+      this.state.time - tracker.lastDefenseLogTime > 4.5
     ) {
-      const duration = clamp(
-        1.05 + (entity.selfAwareness / 100) * 0.55,
-        1.0,
-        1.65
-      );
-      entity.hesitation = {
-        active: true,
-        remaining: duration,
-        duration,
-        cooldown: 0,
-        phase: 0,
-        scoreGap: arbitration.scoreGap,
-      };
-      if (this.state.time - tracker.lastHesitationPulseTime > 3.8) {
-        tracker.lastHesitationPulseTime = this.state.time;
-        this.addPulse(
-          "hesitate",
-          entity.position.x,
-          entity.position.y - 24,
-          `Hesitating (±${Math.round(arbitration.scoreGap)})`
+      tracker.lastLoggedDefense = entity.defenseMechanism.active;
+      tracker.lastDefenseLogTime = this.state.time;
+      if (entity.defenseMechanism.active !== "none") {
+        this.pushLog(
+          entity,
+          "defense",
+          `Defense engaged: ${DEFENSE_LABELS[entity.defenseMechanism.active]} — ${
+            entity.defenseMechanism.reason
+          }`
         );
       }
     }
-    entity.arbitration.hesitating = entity.hesitation.active;
 
-    // 3c. Cognitive Dissonance tracking (risky overrides open a regret window if a crash hits)
-    if (arbitration.dissonanceActive && arbitration.rationalization) {
+    // 3b. Deliberation & Hesitation state machine (Rational & Impulse within 12 pts -> 'hesitating')
+    const hesitationStep = stepHesitationState({
+      current: entity.hesitation,
+      rational: arbitration.rational,
+      impulse: arbitration.impulse,
+      scoreGap: arbitration.scoreGap,
+      drives,
+      selfAwareness: entity.selfAwareness,
+      inFlowState: entity.inFlowState,
+      dt,
+    });
+    entity.hesitation = hesitationStep.hesitation;
+    entity.arbitration.hesitating = entity.hesitation.active;
+    entity.arbitration.cognitiveState = entity.hesitation.active
+      ? "hesitating"
+      : arbitration.dissonanceActive
+        ? "self_deception"
+        : arbitration.isOverride
+          ? "impulse_override"
+          : arbitration.flowActive
+            ? "in_flow"
+            : "rational";
+    entity.arbitration.movementSpeedMultiplier = entity.hesitation.active
+      ? HESITATION_SPEED_MULTIPLIER
+      : 1.0;
+    entity.arbitration.thought = buildActiveThought({
+      cognitiveState: entity.arbitration.cognitiveState,
+      rational: arbitration.rational,
+      impulse: arbitration.impulse,
+      rationalization: arbitration.rationalization,
+      scoreGap: arbitration.scoreGap,
+      impulseCrashRisk: arbitration.impulseCrashRisk,
+      patternTensionActive: arbitration.patternTensionActive,
+      tensionNodeLabel: arbitration.tensionNodeLabel,
+      somaticSample: arbitration.somaticSample,
+      flowActive: arbitration.flowActive,
+      flowDomain: arbitration.flowDomain,
+      defenseMechanism: entity.defenseMechanism,
+    });
+    entity.cognitiveState = entity.arbitration.cognitiveState;
+    entity.activeThought = entity.arbitration.thought;
+
+    if (
+      hesitationStep.started &&
+      this.state.time - tracker.lastHesitationPulseTime > 3.8
+    ) {
+      tracker.lastHesitationPulseTime = this.state.time;
+      this.addPulse(
+        "hesitate",
+        entity.position.x,
+        entity.position.y - 24,
+        `Hesitating (±${Math.round(arbitration.scoreGap)})`
+      );
+    }
+
+    // 3c. Self-Deception & Scheduled Delayed Regret Spike (when Impulse overrides despite crashRisk > 0.6)
+    if (arbitration.shouldScheduleRegret && arbitration.rationalization) {
       entity.activeRationalization = arbitration.rationalization;
       entity.pendingDissonanceRisk = Math.max(
         entity.pendingDissonanceRisk,
-        arbitration.impulseForesight.predictedCrashRisk
+        arbitration.impulseCrashRisk
       );
       entity.pendingDissonanceTimer = Math.max(
         entity.pendingDissonanceTimer,
-        10.5
+        12.0
       );
-      entity.pendingDissonanceLabel = formatActionLabel(
+      const sourceLabel = formatActionLabel(
         arbitration.chosen.action,
         arbitration.chosen.targetDomain
       );
+      entity.pendingDissonanceLabel = sourceLabel;
+
+      const hasRecentSameSpike = entity.scheduledRegretSpikes.some(
+        (s) =>
+          s.sourceAction === arbitration.chosen.action &&
+          this.state.time - s.createdAt < 4.5
+      );
+      if (
+        !hasRecentSameSpike &&
+        this.state.time - tracker.lastScheduledRegretTime >= 3.2
+      ) {
+        tracker.lastScheduledRegretTime = this.state.time;
+        entity.scheduledRegretSpikes.push(
+          createScheduledRegretSpike({
+            id: this.nextId("regret"),
+            action: arbitration.chosen.action,
+            sourceLabel,
+            rationalization: arbitration.rationalization,
+            crashRisk: arbitration.impulseCrashRisk,
+            drives,
+            selfAwareness: entity.selfAwareness,
+            origin: entity.position,
+            timestamp: this.state.time,
+          })
+        );
+        if (entity.scheduledRegretSpikes.length > 4) {
+          entity.scheduledRegretSpikes.shift();
+        }
+        if (drives.energy < 42) {
+          const bRes = recordBeliefEvent({
+            plasticity: entity.plasticity,
+            coreBeliefs: entity.coreBeliefs,
+            event: "exhausted_override",
+            energy: drives.energy,
+            timestamp: this.state.time,
+          });
+          entity.plasticity = bRes.plasticity;
+          entity.coreBeliefs = bRes.coreBeliefs;
+          if (bRes.newlyFormedBelief) {
+            this.pushLog(
+              entity,
+              "belief",
+              `Core belief formed: "${bRes.newlyFormedBelief.statement}"`
+            );
+          }
+        }
+      }
     } else if (!arbitration.isOverride) {
       entity.activeRationalization = null;
     }
@@ -1435,14 +1725,8 @@ export class AutonomousSimulation {
       drives.willpower = clamp(drives.willpower + 2.2 * dt, 0, 100);
     }
 
-    // 5b. Spatial Emotional Memory decay & somatic field reaction
-    for (let i = entity.emotionalMemory.length - 1; i >= 0; i--) {
-      const hotspot = entity.emotionalMemory[i];
-      hotspot.intensity -= hotspot.decay * dt;
-      if (hotspot.intensity <= 0.04) {
-        entity.emotionalMemory.splice(i, 1);
-      }
-    }
+    // 5b. Episodic & Spatial Emotional Memory decay & somatic field reaction
+    entity.emotionalMemory = decayEmotionalMemories(entity.emotionalMemory, dt);
 
     if (arbitration.somaticUnease > 0.24) {
       drives.stress = clamp(
@@ -1470,7 +1754,7 @@ export class AutonomousSimulation {
         this.pushLog(
           entity,
           "event",
-          "Returned to a negative somatic memory hotspot — lingering unease elevating stress."
+          "Returned to a negative somatic memory marker — lingering unease elevating stress."
         );
       }
     } else if (arbitration.somaticWarmth > 0.24) {
@@ -1499,7 +1783,72 @@ export class AutonomousSimulation {
       entity.regret = clamp(entity.regret - 0.65 * dt, 0, 100);
     }
 
-    // 5d. Energy / Stress crash detection following a risky rationalized override
+    // 5d. Evaluate scheduled delayed regret spikes (fire once energy/dopamine drops!)
+    const regretEval = stepScheduledRegretSpikes(
+      entity.scheduledRegretSpikes,
+      drives,
+      dt
+    );
+    entity.scheduledRegretSpikes = regretEval.remaining;
+    for (const { spike, dropReason } of regretEval.triggered) {
+      entity.regret = clamp(entity.regret + spike.regretAmount, 0, 100);
+      drives.stress = clamp(
+        drives.stress + spike.stressRipple * entity.stressSensitivity,
+        0,
+        100
+      );
+      entity.selfAwareness = clamp(entity.selfAwareness + 4.2, 0, 100);
+      entity.emotionalInertia = clamp(entity.emotionalInertia - 0.28, -1, 1);
+
+      this.recordEpisodicMemory(
+        entity,
+        entity.position,
+        "regret",
+        -clamp(0.76 + spike.crashRisk * 0.24, 0.76, 1),
+        clamp(0.72 + spike.crashRisk * 0.26, 0.72, 1),
+        `Regret: ${spike.sourceLabel}`
+      );
+
+      tracker.lastCrashRegretTime = this.state.time;
+      entity.pendingDissonanceTimer = 0;
+      entity.pendingDissonanceRisk = 0;
+      entity.pendingDissonanceLabel = null;
+
+      this.addPulse(
+        "regret",
+        entity.position.x,
+        entity.position.y - 34,
+        `Delayed Regret +${Math.round(spike.regretAmount)}`
+      );
+      this.pushLog(
+        entity,
+        "regret",
+        `Delayed regret spike (+${Math.round(
+          spike.regretAmount
+        )}) after ${dropReason} following ${spike.sourceLabel} (risk ${spike.crashRisk.toFixed(
+          2
+        )}).`
+      );
+
+      const beliefRes = recordBeliefEvent({
+        plasticity: entity.plasticity,
+        coreBeliefs: entity.coreBeliefs,
+        event: "regret_spike",
+        energy: drives.energy,
+        timestamp: this.state.time,
+      });
+      entity.plasticity = beliefRes.plasticity;
+      entity.coreBeliefs = beliefRes.coreBeliefs;
+      if (beliefRes.newlyFormedBelief) {
+        this.pushLog(
+          entity,
+          "belief",
+          `Core belief formed: "${beliefRes.newlyFormedBelief.statement}"`
+        );
+      }
+    }
+
+    // 5e. Energy / Stress crash detection following a risky rationalized override
     const energyOrStressCrash =
       drives.energy <= 26 ||
       drives.stress >= 72 ||
@@ -1509,6 +1858,12 @@ export class AutonomousSimulation {
       energyOrStressCrash &&
       this.state.time - tracker.lastCrashRegretTime > 6.5
     ) {
+      const crashTrigger: MemoryTriggerType =
+        drives.energy <= 26
+          ? "energy_crash"
+          : arbitration.withdrawalActive
+            ? "withdrawal_crash"
+            : "crash";
       const crashReason =
         drives.energy <= 26
           ? `Energy crash (${Math.round(drives.energy)}%)`
@@ -1519,17 +1874,79 @@ export class AutonomousSimulation {
         entity,
         crashReason,
         clamp((drives.stress / 100 + (100 - drives.energy) / 100) * 0.55, 0.35, 1),
-        "crash"
+        crashTrigger
       );
     }
 
     // 6. Node interactions (Recharge, Cheap Dopamine, Familiar/Chaotic, Domain Nodes)
     this.applyNodeInteractions(entity, dt);
 
-    // 7. Update motion trail
+    // 6b. Neuroplasticity & Evolving Core Self-Beliefs (Flow vs. Burnout drift)
+    const resistingTemptation =
+      !arbitration.isOverride &&
+      arbitration.impulse.score > 45 &&
+      arbitration.impulse.action !== arbitration.rational.action;
+    const plasticityStep = stepNeuroplasticityAndBeliefs({
+      plasticity: entity.plasticity,
+      coreBeliefs: entity.coreBeliefs,
+      selfAwareness: entity.selfAwareness,
+      stressSensitivity: entity.stressSensitivity,
+      drives: entity.drives,
+      skills: entity.skills,
+      inFlowState: entity.inFlowState,
+      flowDomain: entity.flowDomain,
+      isOverride: arbitration.isOverride,
+      resistingTemptation,
+      relationships: entity.relationships,
+      dt,
+      timestamp: this.state.time,
+    });
+    entity.plasticity = plasticityStep.plasticity;
+    entity.coreBeliefs = plasticityStep.coreBeliefs;
+    entity.selfAwareness = plasticityStep.selfAwareness;
+    entity.stressSensitivity = plasticityStep.stressSensitivity;
+    if (plasticityStep.newlyFormedBelief) {
+      this.pushLog(
+        entity,
+        "belief",
+        `Core belief formed: "${plasticityStep.newlyFormedBelief.statement}"`
+      );
+    }
+
+    // 7. Derive primary emotional state (happy/sad/confused/torn/anxious/in_flow/numb)
+    const freshSomatic = sampleSomaticField(
+      entity.position,
+      entity.emotionalMemory,
+      this.state.time
+    );
+    entity.arbitration.somaticSample = freshSomatic;
+    entity.arbitration.somaticValence = freshSomatic.valence;
+    entity.arbitration.somaticUnease = freshSomatic.unease;
+    entity.arbitration.somaticWarmth = freshSomatic.warmth;
+    entity.emotion = appraiseEmotion({
+      drives: entity.drives,
+      arbitration: entity.arbitration,
+      somaticSample: freshSomatic,
+      nodeMemory: entity.nodeMemory,
+      delayedEffects: entity.delayedEffects,
+      scheduledRegretSpikes: entity.scheduledRegretSpikes,
+      socialState: entity.socialState,
+      regret: entity.regret,
+      selfAwareness: entity.selfAwareness,
+      emotionalInertia: entity.emotionalInertia,
+      corePassion: entity.corePassion,
+      skills: entity.skills,
+      upbringing: entity.upbringing,
+      coreBeliefs: entity.coreBeliefs,
+      defenseMechanism: entity.defenseMechanism,
+      relationships: entity.relationships,
+      previousEmotion: entity.emotion.primary,
+    });
+
+    // 8. Update motion trail
     this.updateEntityTrail(entity, dt);
 
-    // 8. Log meaningful transitions
+    // 9. Log meaningful transitions
     this.maybeLogDecision(entity);
   }
 
@@ -1576,13 +1993,28 @@ export class AutonomousSimulation {
         `Delayed Spike +${Math.round(scaledStressSpike)} Stress`
       );
 
-      // Delayed trap fallout is a classic crash: accumulate regret & stamp negative spatial memory
+      // Delayed trap fallout is a masked-trigger crash: stamp negative somatic marker at trap & entity
+      const sourceNode = this.state.nodes.find(
+        (n) => n.id === effect.sourceNodeId
+      );
+      const trapPos = sourceNode?.position ?? effect.sourcePosition ?? entity.position;
       this.recordCrashEvent(
         entity,
         `Delayed crash from ${mem.label} (+${Math.round(scaledStressSpike)} stress)`,
         clamp(scaledStressSpike / 32, 0.55, 1),
-        "trap"
+        "masked_trap",
+        trapPos
       );
+      if (distance(trapPos, entity.position) > 76) {
+        this.recordEpisodicMemory(
+          entity,
+          entity.position,
+          "crash",
+          -0.78,
+          0.66,
+          `Fallout from ${mem.label}`
+        );
+      }
 
       if (mem.painfulContacts >= 2 && !mem.flaggedAsTrap) {
         mem.flaggedAsTrap = true;
@@ -1599,6 +2031,22 @@ export class AutonomousSimulation {
           "pattern",
           `Learned pattern: ${mem.label} flagged as known trap (${mem.painfulContacts} painful contacts).`
         );
+        const bRes = recordBeliefEvent({
+          plasticity: entity.plasticity,
+          coreBeliefs: entity.coreBeliefs,
+          event: "masked_trap_flagged",
+          energy: drives.energy,
+          timestamp: this.state.time,
+        });
+        entity.plasticity = bRes.plasticity;
+        entity.coreBeliefs = bRes.coreBeliefs;
+        if (bRes.newlyFormedBelief) {
+          this.pushLog(
+            entity,
+            "belief",
+            `Core belief formed: "${bRes.newlyFormedBelief.statement}"`
+          );
+        }
       } else if (mem.flaggedAsTrap) {
         this.pushLog(
           entity,
@@ -1702,20 +2150,30 @@ export class AutonomousSimulation {
       }
     }
 
-    // Subtle gentle drift force for Avoidant entities when peers crowd close
-    if (entity.upbringing === "avoidant") {
-      for (const peer of this.state.entities) {
-        if (peer.id === entity.id) continue;
-        const d = distance(entity.position, peer.position);
-        if (d < AVOIDANT_CROWD_RADIUS && d > 1) {
-          const away = normalize({
-            x: entity.position.x - peer.position.x,
-            y: entity.position.y - peer.position.y,
-          });
-          const push = (1 - d / AVOIDANT_CROWD_RADIUS) * 58;
-          desiredVel.x += away.x * push;
-          desiredVel.y += away.y * push;
-        }
+    // Subtle gentle drift force for Avoidant entities, Withdrawal defense, or distrusted peers
+    for (const peer of this.state.entities) {
+      if (peer.id === entity.id) continue;
+      const d = distance(entity.position, peer.position);
+      const rel = entity.relationships[peer.id];
+      const isDistrusted = Boolean(rel && rel.trust <= -0.25);
+      const wantsSpace =
+        entity.upbringing === "avoidant" ||
+        entity.defenseMechanism.active === "withdrawal" ||
+        isDistrusted;
+
+      if (wantsSpace && d < AVOIDANT_CROWD_RADIUS && d > 1) {
+        const away = normalize({
+          x: entity.position.x - peer.position.x,
+          y: entity.position.y - peer.position.y,
+        });
+        const basePush =
+          entity.upbringing === "avoidant" ||
+          entity.defenseMechanism.active === "withdrawal"
+            ? 58
+            : 42 * Math.abs(rel?.trust ?? 0.3);
+        const push = (1 - d / AVOIDANT_CROWD_RADIUS) * basePush;
+        desiredVel.x += away.x * push;
+        desiredVel.y += away.y * push;
       }
     }
 
@@ -1766,8 +2224,9 @@ export class AutonomousSimulation {
         }
       }
 
-      desiredVel.x = desiredVel.x * 0.26 + oscAxis.x * osc * 34;
-      desiredVel.y = desiredVel.y * 0.26 + oscAxis.y * osc * 34;
+      const slowScale = entity.arbitration.movementSpeedMultiplier;
+      desiredVel.x = desiredVel.x * slowScale + oscAxis.x * osc * 30;
+      desiredVel.y = desiredVel.y * slowScale + oscAxis.y * osc * 30;
     }
 
     const steerAlpha = clamp(dt * 5.2, 0, 1);
@@ -1943,7 +2402,7 @@ export class AutonomousSimulation {
               entity.pendingDissonanceRisk,
               Math.max(
                 HIGH_CRASH_RISK_THRESHOLD,
-                entity.arbitration.impulseForesight.predictedCrashRisk
+                entity.arbitration.impulseCrashRisk
               )
             );
             entity.pendingDissonanceTimer = Math.max(
@@ -1959,7 +2418,7 @@ export class AutonomousSimulation {
                 entity,
                 `Diminished binge crash at ${node.label} (${effPct}% return)`,
                 clamp((1 - efficiency) * 0.9 + (100 - drives.energy) / 140, 0.45, 1),
-                "crash"
+                "withdrawal_crash"
               );
             }
           }
@@ -1986,6 +2445,7 @@ export class AutonomousSimulation {
             sourceNodeId: node.id,
             sourceNodeLabel: node.label,
             sourceNodeType: node.type,
+            sourcePosition: { ...node.position },
             remainingTime: delaySeconds,
             totalDelay: delaySeconds,
             stressSpike: 22,
@@ -2122,14 +2582,13 @@ export class AutonomousSimulation {
       if (!tracker.wasInFlow) {
         tracker.wasInFlow = true;
         tracker.lastFlowAnchorTime = this.state.time;
-        this.addEmotionalHotspot(
+        this.recordEpisodicMemory(
           entity,
           node.position,
+          "flow",
           0.92,
           0.84,
-          0.011,
-          94,
-          "flow"
+          `${spec.label} Flow Anchor`
         );
         this.addPulse(
           "flow",
@@ -2144,6 +2603,22 @@ export class AutonomousSimulation {
             nextSkill
           )}%) — clean dopamine, zero tolerance, warm creative anchor imprinted.`
         );
+        const flowBeliefRes = recordBeliefEvent({
+          plasticity: entity.plasticity,
+          coreBeliefs: entity.coreBeliefs,
+          event: "flow_milestone",
+          domain,
+          timestamp: this.state.time,
+        });
+        entity.plasticity = flowBeliefRes.plasticity;
+        entity.coreBeliefs = flowBeliefRes.coreBeliefs;
+        if (flowBeliefRes.newlyFormedBelief) {
+          this.pushLog(
+            entity,
+            "belief",
+            `Core belief formed: "${flowBeliefRes.newlyFormedBelief.statement}"`
+          );
+        }
       } else if (this.state.time - tracker.lastFlowPulseTime > 3.6) {
         tracker.lastFlowPulseTime = this.state.time;
         this.addPulse(
@@ -2156,14 +2631,15 @@ export class AutonomousSimulation {
 
       if (this.state.time - tracker.lastFlowAnchorTime > 4.5) {
         tracker.lastFlowAnchorTime = this.state.time;
-        this.addEmotionalHotspot(
+        this.recordEpisodicMemory(
           entity,
           node.position,
-          0.92,
-          0.78,
-          0.01,
-          96,
-          "flow"
+          entity.corePassion === domain ? "core_passion" : "flow",
+          entity.corePassion === domain ? 1.0 : 0.92,
+          0.8,
+          entity.corePassion === domain
+            ? `${spec.label} Core Passion`
+            : `${spec.label} Flow Anchor`
         );
       }
     }
@@ -2180,6 +2656,14 @@ export class AutonomousSimulation {
     ) {
       entity.corePassion = nextCore;
       const coreSpec = DOMAIN_SPECS[nextCore];
+      this.recordEpisodicMemory(
+        entity,
+        node.position,
+        "core_passion",
+        1.0,
+        0.96,
+        `${coreSpec.label} Core Passion`
+      );
       this.addPulse(
         "passion",
         entity.position.x,
@@ -2193,6 +2677,22 @@ export class AutonomousSimulation {
           entity.skills[nextCore]
         )}% mastery)!`
       );
+      const passionBeliefRes = recordBeliefEvent({
+        plasticity: entity.plasticity,
+        coreBeliefs: entity.coreBeliefs,
+        event: "core_passion",
+        domain: nextCore,
+        timestamp: this.state.time,
+      });
+      entity.plasticity = passionBeliefRes.plasticity;
+      entity.coreBeliefs = passionBeliefRes.coreBeliefs;
+      if (passionBeliefRes.newlyFormedBelief) {
+        this.pushLog(
+          entity,
+          "belief",
+          `Core belief formed: "${passionBeliefRes.newlyFormedBelief.statement}"`
+        );
+      }
     }
   }
 
@@ -2283,9 +2783,11 @@ export class AutonomousSimulation {
 
     let summary: string;
     if (isDissonanceEntry && arb.rationalization) {
-      summary = `${arb.rationalization} (Crash risk ${Math.round(
-        arb.impulseForesight.predictedCrashRisk
-      )}%, E→${Math.round(arb.impulseForesight.predictedEnergy)}%)`;
+      summary = `${arb.rationalization} (Crash risk ${arb.impulseCrashRisk.toFixed(
+        2
+      )}, E→${Math.round(arb.impulseForesight.predictedEnergy)}%, T→${Math.round(
+        arb.impulseForesight.predictedTolerance
+      )}%)`;
       tracker.lastLoggedRationalization = arb.rationalization;
       tracker.lastRationalizationLogTime = this.state.time;
     } else if (arb.isOverride && arb.patternTensionActive) {
@@ -2340,80 +2842,47 @@ export class AutonomousSimulation {
     tracker.lastLogTime = this.state.time;
   }
 
-  private addEmotionalHotspot(
+  private recordEpisodicMemory(
     entity: Entity,
     position: Vec2,
+    triggerType: MemoryTriggerType,
     valence: number,
     intensity: number,
-    decay: number,
-    radius: number,
-    source: EmotionalHotspot["source"]
+    label?: string
   ): void {
-    const sameSign = (a: number, b: number) => (a < 0 && b < 0) || (a > 0 && b > 0);
-    // Merge into nearby same-valence hotspot to keep the spatial memory list lightweight
-    for (const existing of entity.emotionalMemory) {
-      if (
-        sameSign(existing.valence, valence) &&
-        distance({ x: existing.x, y: existing.y }, position) < 64
-      ) {
-        existing.x = existing.x * 0.65 + position.x * 0.35;
-        existing.y = existing.y * 0.65 + position.y * 0.35;
-        existing.intensity = clamp(
-          Math.max(existing.intensity, intensity) + 0.18,
-          0,
-          1
-        );
-        existing.valence =
-          valence < 0
-            ? Math.min(existing.valence, valence)
-            : Math.max(existing.valence, valence);
-        existing.radius = Math.max(existing.radius, radius);
-        return;
-      }
-    }
-
-    entity.emotionalMemory.push({
+    const incoming = createEmotionalMemory({
       id: this.nextId("mem"),
       x: position.x,
       y: position.y,
-      valence: clamp(valence, -1, 1),
-      intensity: clamp(intensity, 0.1, 1),
-      decay,
-      radius,
-      source,
+      triggerType,
+      valence,
+      intensity,
+      timestamp: this.state.time,
+      label,
     });
-
-    // Keep list lightweight (max 10 hotspots per entity, dropping weakest)
-    if (entity.emotionalMemory.length > 10) {
-      let weakestIdx = 0;
-      for (let i = 1; i < entity.emotionalMemory.length; i++) {
-        if (
-          entity.emotionalMemory[i].intensity <
-          entity.emotionalMemory[weakestIdx].intensity
-        ) {
-          weakestIdx = i;
-        }
-      }
-      entity.emotionalMemory.splice(weakestIdx, 1);
-    }
+    entity.emotionalMemory = recordEmotionalMemory(
+      entity.emotionalMemory,
+      incoming
+    );
   }
 
   private recordCrashEvent(
     entity: Entity,
     causeLabel: string,
     severity: number,
-    source: "crash" | "trap"
+    triggerType: MemoryTriggerType,
+    markerPos: Vec2 = entity.position
   ): void {
     const tracker = this.getTracker(entity.id);
     tracker.lastCrashRegretTime = this.state.time;
 
     const hadDissonance =
       entity.pendingDissonanceTimer > 0 &&
-      entity.pendingDissonanceRisk >= HIGH_CRASH_RISK_THRESHOLD;
+      entity.pendingDissonanceRisk > HIGH_CRASH_RISK_THRESHOLD;
 
     const awarenessScale = 0.55 + entity.selfAwareness / 140;
     const regretGain = hadDissonance
-      ? (13 + (entity.pendingDissonanceRisk / 100) * 18) * awarenessScale
+      ? (13 + entity.pendingDissonanceRisk * 18) * awarenessScale
       : (6 + severity * 9) * awarenessScale;
 
     entity.regret = clamp(entity.regret + regretGain, 0, 100);
@@ -2428,15 +2897,14 @@ export class AutonomousSimulation {
       1
     );
 
-    // Leave negative somatic imprint at crash location
-    this.addEmotionalHotspot(
+    // Leave negative somatic marker at crash / masked-trap location
+    this.recordEpisodicMemory(
       entity,
-      entity.position,
-      -clamp(0.72 + severity * 0.28, 0.72, 1),
-      clamp(0.76 + severity * 0.24, 0.76, 1),
-      0.014,
-      86,
-      source
+      markerPos,
+      triggerType,
+      -clamp(0.74 + severity * 0.26, 0.74, 1),
+      clamp(0.78 + severity * 0.22, 0.78, 1),
+      causeLabel
     );
 
     const contextSuffix =
@@ -2448,7 +2916,7 @@ export class AutonomousSimulation {
       "regret",
       entity.position.x,
       entity.position.y - 34,
-      `+${Math.round(regretGain)} Regret · Somatic Scar`
+      `+${Math.round(regretGain)} Regret · Somatic Marker`
     );
 
     this.pushLog(
@@ -2458,12 +2926,29 @@ export class AutonomousSimulation {
         regretGain
       )} (now ${Math.round(entity.regret)}%), awareness ${Math.round(
         entity.selfAwareness
-      )}%. Negative imprint left here.`
+      )}%. Negative marker stored.`
     );
 
     entity.pendingDissonanceTimer = 0;
     entity.pendingDissonanceRisk = 0;
     entity.pendingDissonanceLabel = null;
+
+    const crashBeliefRes = recordBeliefEvent({
+      plasticity: entity.plasticity,
+      coreBeliefs: entity.coreBeliefs,
+      event: "crash",
+      energy: entity.drives.energy,
+      timestamp: this.state.time,
+    });
+    entity.plasticity = crashBeliefRes.plasticity;
+    entity.coreBeliefs = crashBeliefRes.coreBeliefs;
+    if (crashBeliefRes.newlyFormedBelief) {
+      this.pushLog(
+        entity,
+        "belief",
+        `Core belief formed: "${crashBeliefRes.newlyFormedBelief.statement}"`
+      );
+    }
   }
 
   private pushLog(
