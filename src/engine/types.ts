@@ -104,6 +104,46 @@ export type MindAction =
   | "social_drift"
   | "wander";
 
+export interface ActionForesight {
+  /** Projected energy [0..100] over a 2-step horizon (action + immediate consequence) */
+  predictedEnergy: number;
+  /** Projected crash/burnout/fallout risk [0..100] over a 2-step horizon */
+  predictedCrashRisk: number;
+  /** Projected stress [0..100] after the 2-step consequence */
+  predictedStress: number;
+  /** Concise 2-step foresight note */
+  summary: string;
+}
+
+export interface EmotionalHotspot {
+  id: string;
+  x: number;
+  y: number;
+  /** Negative (-1..0) for crash somatic imprint, positive (0..+1) for warm Flow anchor */
+  valence: number;
+  /** Current somatic imprint strength [0..1] */
+  intensity: number;
+  /** Intensity decay per second */
+  decay: number;
+  /** Spatial influence radius (px) */
+  radius: number;
+  source: "crash" | "flow" | "trap";
+}
+
+export interface HesitationState {
+  active: boolean;
+  /** Remaining hesitation oscillation duration (seconds) */
+  remaining: number;
+  /** Total duration of this hesitation window (seconds) */
+  duration: number;
+  /** Cooldown before hesitation can re-trigger (seconds) */
+  cooldown: number;
+  /** Continuous oscillation phase (radians) */
+  phase: number;
+  /** Rational vs. Impulse score gap that triggered hesitation */
+  scoreGap: number;
+}
+
 export interface MindDecision {
   action: MindAction;
   targetNodeId: string | null;
@@ -113,6 +153,8 @@ export interface MindDecision {
   reason: string;
   targetDomain?: PassionDomain | null;
   targetPeerId?: string | null;
+  /** 2-step projected consequence of taking this candidate action */
+  foresight: ActionForesight;
 }
 
 export type ActiveMind = "rational" | "impulse";
@@ -157,11 +199,29 @@ export interface ArbitrationResult {
   flowDomain: PassionDomain | null;
   /** True when practicing a domain at skill < 20 and experiencing frustration stress */
   frustrationActive: boolean;
+  /** Rational Mind's 2-step projection of the Impulse Mind's candidate action */
+  impulseForesight: ActionForesight;
+  /** Absolute score gap between Rational and Impulse candidates */
+  scoreGap: number;
+  /** True when Rational & Impulse scores are close (<= 12) and entity is hesitating */
+  hesitating: boolean;
+  /** True when Impulse overrides Rationality despite high predicted crash risk */
+  dissonanceActive: boolean;
+  /** Contextual self-deception rationalization generated on high-risk overrides */
+  rationalization: string | null;
+  /** Net spatial emotional memory valence [-1..1] at entity's current position */
+  somaticValence: number;
+  /** Somatic unease [0..1] from negative crash imprints near entity */
+  somaticUnease: number;
+  /** Warm creative anchor strength [0..1] from Flow imprints near entity */
+  somaticWarmth: number;
 }
 
 export type DecisionLogKind =
   | "rational"
   | "override"
+  | "dissonance"
+  | "regret"
   | "event"
   | "pattern"
   | "flow"
@@ -182,6 +242,8 @@ export interface DecisionLogEntry {
   patternTension: boolean;
   upbringing: UpbringingArchetype;
   summary: string;
+  rationalization?: string | null;
+  predictedCrashRisk?: number;
   drivesSnapshot: Drives;
 }
 
@@ -206,7 +268,11 @@ export interface FeedbackPulse {
     | "flow"
     | "passion"
     | "frustration"
-    | "social";
+    | "social"
+    | "dissonance"
+    | "regret"
+    | "hesitate"
+    | "somatic";
   x: number;
   y: number;
   text: string;
@@ -264,6 +330,24 @@ export interface Entity {
   flowDomain: PassionDomain | null;
   /** True while practicing a domain with skill < 20 (experiencing learning frustration) */
   frustrated: boolean;
+  /** Accumulated cognitive dissonance regret [0..100] after risky overrides crash */
+  regret: number;
+  /** Metacognitive clarity [0..100] that deepens foresight and trap/crash insight */
+  selfAwareness: number;
+  /** Affective momentum [-1..1]: negative after crashes/regret, positive after Flow/calm */
+  emotionalInertia: number;
+  /** Micro-state when Rational & Impulse scores are close (within 12 points) */
+  hesitation: HesitationState;
+  /** Lightweight spatial emotional memory hotspots (negative crash imprints & Flow anchors) */
+  emotionalMemory: EmotionalHotspot[];
+  /** Current self-deception rationalization active during a high-risk override */
+  activeRationalization: string | null;
+  /** Highest predicted crash risk from recent risky override awaiting fallout check */
+  pendingDissonanceRisk: number;
+  /** Remaining window (seconds) where a crash will trigger regret accumulation */
+  pendingDissonanceTimer: number;
+  /** Context label of the risky override for crash-regret logging */
+  pendingDissonanceLabel: string | null;
   drives: Drives;
   arbitration: ArbitrationResult;
   nodeMemory: Record<string, NodeMemoryEntry>;

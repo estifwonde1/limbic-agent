@@ -12,6 +12,7 @@ import {
 } from "@/engine/brain";
 import type { AutonomousSimulation } from "@/engine/simulation";
 import type {
+  EmotionalHotspot,
   Entity,
   NodeMemoryEntry,
   NodeType,
@@ -163,6 +164,77 @@ function drawGrid(
     for (let y = step; y < height; y += step) {
       ctx.fillRect(x - 0.75, y - 0.75, 1.5, 1.5);
     }
+  }
+}
+
+/**
+ * Renders the selected entity's spatial emotional memory hotspots on the world floor:
+ * - Negative somatic imprints (from bad crashes/traps): faint crimson unease stain
+ * - Positive creative anchors (from Flow states): soft warm teal-gold glow
+ */
+function drawEmotionalHotspots(
+  ctx: CanvasRenderingContext2D,
+  hotspots: EmotionalHotspot[],
+  time: number
+): void {
+  if (hotspots.length === 0) return;
+
+  for (const h of hotspots) {
+    if (h.intensity <= 0.04) continue;
+    const breathe = 0.94 + 0.06 * Math.sin(time * (h.valence < 0 ? 2.4 : 1.3) + h.x * 0.02);
+    const r = h.radius * breathe;
+
+    ctx.save();
+    if (h.valence < 0) {
+      // Negative somatic crash imprint
+      const grad = ctx.createRadialGradient(h.x, h.y, r * 0.12, h.x, h.y, r);
+      grad.addColorStop(0, `rgba(244, 63, 94, ${h.intensity * 0.17})`);
+      grad.addColorStop(0.55, `rgba(225, 29, 72, ${h.intensity * 0.08})`);
+      grad.addColorStop(1, "rgba(244, 63, 94, 0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(h.x, h.y, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = `rgba(251, 113, 133, ${h.intensity * 0.24})`;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 6]);
+      ctx.beginPath();
+      ctx.arc(h.x, h.y, r * 0.62, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (h.intensity > 0.3) {
+        ctx.fillStyle = `rgba(253, 164, 175, ${Math.min(0.48, h.intensity * 0.55)})`;
+        ctx.font = "500 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("somatic unease", h.x, h.y + r * 0.62 + 10);
+      }
+    } else {
+      // Warm creative Flow anchor
+      const grad = ctx.createRadialGradient(h.x, h.y, r * 0.1, h.x, h.y, r);
+      grad.addColorStop(0, `rgba(45, 212, 191, ${h.intensity * 0.16})`);
+      grad.addColorStop(0.5, `rgba(251, 191, 36, ${h.intensity * 0.08})`);
+      grad.addColorStop(1, "rgba(45, 212, 191, 0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(h.x, h.y, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = `rgba(94, 234, 212, ${h.intensity * 0.22})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(h.x, h.y, r * 0.58, 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (h.intensity > 0.3) {
+        ctx.fillStyle = `rgba(153, 246, 228, ${Math.min(0.45, h.intensity * 0.5)})`;
+        ctx.font = "500 8.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("flow anchor", h.x, h.y + r * 0.58 + 10);
+      }
+    }
+    ctx.restore();
   }
 }
 
@@ -792,17 +864,43 @@ function drawEntity(
     ctx.restore();
   }
 
-  // Intention lines (full for selected entity, muted for unselected)
+  // Intention lines & Inner Conflict visualization
   const chasingChaotic =
     chosen.action === "seek_chaotic" || chosen.action === "engage_chaotic";
+  const isHesitating = entity.hesitation.active;
+  const deviatingToImpulse =
+    isOverride &&
+    Boolean(rational.targetPosition) &&
+    Boolean(chosen.targetPosition) &&
+    (rational.targetNodeId !== chosen.targetNodeId ||
+      rational.action !== chosen.action);
 
   if (isSelected) {
-    if (rational.targetPosition) {
+    if (isHesitating && rational.targetPosition && impulse.targetPosition) {
+      // During hesitation micro-state, alternate emphasis between both competing targets
+      const sway = 0.5 + 0.5 * Math.sin(entity.hesitation.phase);
+      drawIntentionLine(
+        ctx,
+        entity.position,
+        rational.targetPosition,
+        `rgba(52, 211, 153, ${0.28 + (1 - sway) * 0.42})`,
+        true,
+        1.5
+      );
+      drawIntentionLine(
+        ctx,
+        entity.position,
+        impulse.targetPosition,
+        `rgba(232, 121, 249, ${0.28 + sway * 0.42})`,
+        true,
+        1.5
+      );
+    } else if (rational.targetPosition) {
       const ratColor =
         flowActive && flowDomain
           ? DOMAIN_SPECS[flowDomain].color
           : isOverride
-            ? "rgba(52, 211, 153, 0.38)"
+            ? "rgba(52, 211, 153, 0.44)"
             : "rgba(52, 211, 153, 0.56)";
       drawIntentionLine(
         ctx,
@@ -810,11 +908,11 @@ function drawEntity(
         rational.targetPosition,
         ratColor,
         true,
-        isOverride ? 1.2 : 1.5
+        isOverride ? 1.35 : 1.5
       );
     }
 
-    if (isOverride && chosen.targetPosition) {
+    if (!isHesitating && isOverride && chosen.targetPosition) {
       const pulseAlpha = 0.65 + 0.28 * Math.sin(time * 7);
       const overrideStroke = chasingChaotic
         ? `rgba(251, 191, 36, ${pulseAlpha})`
@@ -829,7 +927,36 @@ function drawEntity(
         false,
         2.0
       );
-    } else if (patternTensionActive && impulse.targetPosition) {
+
+      // Subtle label on the faint dashed Rational line so the inner conflict gap is self-evident
+      if (deviatingToImpulse && rational.targetPosition) {
+        const ratDist = distance(entity.position, rational.targetPosition);
+        if (ratDist > 58) {
+          const mx =
+            entity.position.x +
+            (rational.targetPosition.x - entity.position.x) * 0.52;
+          const my =
+            entity.position.y +
+            (rational.targetPosition.y - entity.position.y) * 0.52;
+          const knowsLabel = `knows: ${formatActionLabel(
+            rational.action,
+            rational.targetDomain
+          )}`;
+          ctx.save();
+          ctx.font = "500 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+          const lw = ctx.measureText(knowsLabel).width + 8;
+          ctx.fillStyle = "rgba(9, 9, 11, 0.72)";
+          ctx.beginPath();
+          ctx.roundRect(mx - lw / 2, my - 7, lw, 13, 3);
+          ctx.fill();
+          ctx.fillStyle = "rgba(110, 231, 183, 0.78)";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(knowsLabel, mx, my);
+          ctx.restore();
+        }
+      }
+    } else if (!isHesitating && patternTensionActive && impulse.targetPosition) {
       const tugAlpha = 0.34 + 0.2 * Math.sin(time * 6);
       drawIntentionLine(
         ctx,
@@ -840,15 +967,28 @@ function drawEntity(
         1.3
       );
     }
-  } else if (chosen.targetPosition && chosen.action !== "wander") {
-    drawIntentionLine(
-      ctx,
-      entity.position,
-      chosen.targetPosition,
-      isOverride ? "rgba(232, 121, 249, 0.22)" : "rgba(52, 211, 153, 0.18)",
-      true,
-      1.0
-    );
+  } else {
+    // Unselected entities: still reveal the faint dashed Rational target whenever deviating toward Impulse
+    if (deviatingToImpulse && rational.targetPosition) {
+      drawIntentionLine(
+        ctx,
+        entity.position,
+        rational.targetPosition,
+        "rgba(52, 211, 153, 0.26)",
+        true,
+        1.0
+      );
+    }
+    if (chosen.targetPosition && chosen.action !== "wander") {
+      drawIntentionLine(
+        ctx,
+        entity.position,
+        chosen.targetPosition,
+        isOverride ? "rgba(232, 121, 249, 0.26)" : "rgba(52, 211, 153, 0.18)",
+        !isOverride,
+        1.0
+      );
+    }
   }
 
   const { x, y } = entity.position;
@@ -912,6 +1052,24 @@ function drawEntity(
       -Math.PI / 2,
       -Math.PI / 2 + progress * Math.PI * 2
     );
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Hesitation split-mind oscillation brackets
+  if (entity.hesitation.active) {
+    const swayAngle = Math.sin(entity.hesitation.phase) * 0.45;
+    const hr = entity.radius + 9.5;
+    ctx.save();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = "rgba(52, 211, 153, 0.72)";
+    ctx.beginPath();
+    ctx.arc(x, y, hr, Math.PI * 0.65 + swayAngle, Math.PI * 1.35 + swayAngle);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(232, 121, 249, 0.72)";
+    ctx.beginPath();
+    ctx.arc(x, y, hr, -Math.PI * 0.35 + swayAngle, Math.PI * 0.35 + swayAngle);
     ctx.stroke();
     ctx.restore();
   }
@@ -996,25 +1154,33 @@ function drawEntity(
 
   let tagText: string;
   if (isSelected) {
-    const prefix = flowActive
-      ? "FLOW"
-      : isOverride
-        ? patternTensionActive
-          ? "UPBRINGING OVERRIDE"
-          : "OVERRIDE"
-        : entity.frustrated
-          ? "FRUSTRATED"
-          : "RATIONAL";
-    tagText = `${entity.name} · ${prefix} · ${formatActionLabel(
-      chosen.action,
-      chosen.targetDomain
-    ).toUpperCase()}${passionBadge}`;
+    const prefix = entity.hesitation.active
+      ? `HESITATING (±${Math.round(entity.hesitation.scoreGap)})`
+      : flowActive
+        ? "FLOW"
+        : isOverride
+          ? patternTensionActive
+            ? "UPBRINGING OVERRIDE"
+            : entity.arbitration.dissonanceActive
+              ? "DISSONANCE"
+              : "OVERRIDE"
+          : entity.frustrated
+            ? "FRUSTRATED"
+            : "RATIONAL";
+    tagText = entity.hesitation.active
+      ? `${entity.name} · ${prefix}${passionBadge}`
+      : `${entity.name} · ${prefix} · ${formatActionLabel(
+          chosen.action,
+          chosen.targetDomain
+        ).toUpperCase()}${passionBadge}`;
   } else {
-    const shortStatus = flowActive
-      ? "FLOW"
-      : isOverride
-        ? "IMPULSE"
-        : UPBRINGING_PROFILES[entity.upbringing].shortLabel.toUpperCase();
+    const shortStatus = entity.hesitation.active
+      ? "HESITATING"
+      : flowActive
+        ? "FLOW"
+        : isOverride
+          ? "IMPULSE"
+          : UPBRINGING_PROFILES[entity.upbringing].shortLabel.toUpperCase();
     tagText = `${entity.name} · ${shortStatus}${passionBadge}`;
   }
 
@@ -1070,6 +1236,11 @@ function renderSimulation(
   ctx.fillRect(0, 0, worldWidth, worldHeight);
 
   drawGrid(ctx, worldWidth, worldHeight);
+
+  // Draw selected entity's spatial emotional memory hotspots (crash scars & warm Flow anchors)
+  if (selectedEntity && selectedEntity.emotionalMemory.length > 0) {
+    drawEmotionalHotspots(ctx, selectedEntity.emotionalMemory, time);
+  }
 
   // Draw nodes with selected entity's memory / highlights
   for (const node of nodes) {
@@ -1149,6 +1320,10 @@ function renderSimulation(
     else if (p.kind === "flow") color = `rgba(45, 212, 191, ${alpha})`;
     else if (p.kind === "passion") color = `rgba(253, 224, 71, ${alpha})`;
     else if (p.kind === "social") color = `rgba(110, 231, 183, ${alpha})`;
+    else if (p.kind === "dissonance") color = `rgba(240, 171, 252, ${alpha})`;
+    else if (p.kind === "hesitate") color = `rgba(125, 211, 252, ${alpha})`;
+    else if (p.kind === "regret" || p.kind === "somatic")
+      color = `rgba(251, 113, 133, ${alpha})`;
     else if (p.kind === "delayed_spike" || p.kind === "withdrawal")
       color = `rgba(251, 113, 133, ${alpha})`;
 
@@ -1462,6 +1637,10 @@ export function EntityCanvas({
         <span className="flex items-center gap-1.5">
           <span className="h-1.5 w-1.5 rounded-full bg-violet-400" />
           Rhythm
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="w-3 border-t border-dashed border-emerald-400/80" />
+          Rational Gap
         </span>
         <span className="hidden text-zinc-500 xl:inline">
           Click entity to inspect · Click empty to spawn · Right-click to remove

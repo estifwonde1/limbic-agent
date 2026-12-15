@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import {
   DOMAIN_SPECS,
   formatActionLabel,
+  HIGH_CRASH_RISK_THRESHOLD,
   PASSION_DOMAINS,
   SKILL_CORE_PASSION_THRESHOLD,
   SKILL_FLOW_THRESHOLD,
@@ -191,6 +192,12 @@ export function MindInspector({
     inFlowState,
     flowDomain,
     frustrated,
+    regret,
+    selfAwareness,
+    emotionalInertia,
+    hesitation,
+    emotionalMemory,
+    activeRationalization,
     nodeMemory,
     delayedEffects,
     socialState,
@@ -210,7 +217,15 @@ export function MindInspector({
     cueMultiplier,
     allurePullActive,
     patternTensionActive,
+    impulseForesight,
+    scoreGap,
+    dissonanceActive,
+    somaticUnease,
+    somaticWarmth,
   } = arbitration;
+
+  const negativeHotspotsCount = emotionalMemory.filter((h) => h.valence < 0).length;
+  const positiveHotspotsCount = emotionalMemory.filter((h) => h.valence > 0).length;
 
   const upbringingSpec = UPBRINGING_PROFILES[upbringing];
   const upbringingAccent = UPBRINGING_ACCENTS[upbringing];
@@ -240,38 +255,46 @@ export function MindInspector({
           <div className="flex min-w-0 items-center gap-2">
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${
-                inFlowState
-                  ? "bg-teal-400 shadow-[0_0_8px_rgba(45,212,191,0.9)]"
-                  : isOverride
-                    ? patternTensionActive
-                      ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]"
-                      : "bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.85)]"
-                    : "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
+                hesitation.active
+                  ? "bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.9)]"
+                  : inFlowState
+                    ? "bg-teal-400 shadow-[0_0_8px_rgba(45,212,191,0.9)]"
+                    : isOverride
+                      ? patternTensionActive
+                        ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]"
+                        : "bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.85)]"
+                      : "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
               }`}
             />
             <span
               className={`truncate font-mono text-[11px] font-semibold tracking-wider ${
-                inFlowState
-                  ? "text-teal-300"
-                  : isOverride
-                    ? patternTensionActive
-                      ? "text-amber-300"
-                      : "text-fuchsia-300"
-                    : "text-emerald-300"
+                hesitation.active
+                  ? "text-sky-300"
+                  : inFlowState
+                    ? "text-teal-300"
+                    : isOverride
+                      ? patternTensionActive
+                        ? "text-amber-300"
+                        : "text-fuchsia-300"
+                      : "text-emerald-300"
               }`}
             >
               {entity.name} ·{" "}
-              {inFlowState && flowDomain
-                ? `FLOW (${DOMAIN_SPECS[flowDomain].shortLabel.toUpperCase()})`
-                : isOverride
-                  ? patternTensionActive
-                    ? "UPBRINGING OVERRIDE"
-                    : "IMPULSE OVERRIDE"
-                  : frustrated
-                    ? "FRUSTRATED PRACTICE"
-                    : patternTensionActive
-                      ? "RATIONAL RESISTING"
-                      : "RATIONAL CONTROL"}
+              {hesitation.active
+                ? `HESITATING (±${Math.round(scoreGap)})`
+                : inFlowState && flowDomain
+                  ? `FLOW (${DOMAIN_SPECS[flowDomain].shortLabel.toUpperCase()})`
+                  : isOverride
+                    ? patternTensionActive
+                      ? "UPBRINGING OVERRIDE"
+                      : dissonanceActive
+                        ? "COGNITIVE DISSONANCE"
+                        : "IMPULSE OVERRIDE"
+                    : frustrated
+                      ? "FRUSTRATED PRACTICE"
+                      : patternTensionActive
+                        ? "RATIONAL RESISTING"
+                        : "RATIONAL CONTROL"}
             </span>
           </div>
 
@@ -376,6 +399,18 @@ export function MindInspector({
               W/D +{withdrawalRate.toFixed(1)}/s
             </span>
           )}
+
+          {somaticUnease > 0.24 && (
+            <span className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-rose-300">
+              SOMATIC UNEASE
+            </span>
+          )}
+
+          {somaticWarmth > 0.24 && (
+            <span className="rounded border border-teal-500/40 bg-teal-500/10 px-1.5 py-0.5 text-teal-300">
+              FLOW ANCHOR
+            </span>
+          )}
         </div>
       </section>
 
@@ -386,8 +421,19 @@ export function MindInspector({
             Neuro Telemetry
           </h2>
           <span className="font-mono text-[10px] text-zinc-500">
-            Craving {Math.round(cravingLevel)}% · Stress ×
-            {entity.stressSensitivity.toFixed(2)}
+            Craving {Math.round(cravingLevel)}% · Inertia{" "}
+            <span
+              className={
+                emotionalInertia > 0.12
+                  ? "text-teal-300"
+                  : emotionalInertia < -0.12
+                    ? "text-rose-300"
+                    : "text-zinc-400"
+              }
+            >
+              {emotionalInertia >= 0 ? "+" : ""}
+              {emotionalInertia.toFixed(2)}
+            </span>
           </span>
         </div>
 
@@ -459,6 +505,20 @@ export function MindInspector({
             barClass="bg-violet-400"
             tag={drives.boredom >= 58 ? "Restless" : undefined}
             tagClass="text-violet-400"
+          />
+          <MiniMeter
+            label="Regret"
+            value={regret}
+            barClass="bg-rose-500"
+            tag={regret >= 40 ? "Heavy" : regret >= 15 ? "Lingering" : undefined}
+            tagClass="text-rose-300"
+          />
+          <MiniMeter
+            label="Self-Awareness"
+            value={selfAwareness}
+            barClass="bg-teal-400"
+            tag={selfAwareness >= 65 ? "Lucid" : selfAwareness < 35 ? "Foggy" : undefined}
+            tagClass={selfAwareness >= 65 ? "text-teal-300" : "text-amber-300"}
           />
           <div className="col-span-2">
             <MiniMeter
@@ -639,6 +699,18 @@ export function MindInspector({
                   <p className="mt-1 line-clamp-2 text-[9.5px] leading-snug text-zinc-400">
                     {rational.reason}
                   </p>
+                  <div className="mt-1 flex items-center justify-between border-t border-zinc-800/70 pt-1 font-mono text-[8.5px] text-zinc-500">
+                    <span>2-Step E→{Math.round(rational.foresight.predictedEnergy)}%</span>
+                    <span
+                      className={
+                        rational.foresight.predictedCrashRisk >= HIGH_CRASH_RISK_THRESHOLD
+                          ? "text-amber-300"
+                          : "text-emerald-400/80"
+                      }
+                    >
+                      Risk {Math.round(rational.foresight.predictedCrashRisk)}%
+                    </span>
+                  </div>
                 </div>
 
                 {/* Impulse Card */}
@@ -712,16 +784,63 @@ export function MindInspector({
                   <p className="mt-1 line-clamp-2 text-[9.5px] leading-snug text-zinc-400">
                     {impulse.reason}
                   </p>
+                  <div className="mt-1 flex items-center justify-between border-t border-zinc-800/70 pt-1 font-mono text-[8.5px] text-zinc-500">
+                    <span>Proj E→{Math.round(impulseForesight.predictedEnergy)}%</span>
+                    <span
+                      className={
+                        impulseForesight.predictedCrashRisk >= HIGH_CRASH_RISK_THRESHOLD
+                          ? "font-semibold text-rose-300"
+                          : "text-zinc-400"
+                      }
+                    >
+                      Crash {Math.round(impulseForesight.predictedCrashRisk)}%
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              {/* Compact Hindsight Memory Strip */}
-              {memoryEntries.length > 0 && (
+              {/* Active Hesitation or Self-Deception Rationalization Strip */}
+              {hesitation.active ? (
+                <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-500/[0.08] px-2.5 py-1.5 font-mono text-[9.5px] text-sky-200">
+                  <span>
+                    Hesitating — Rational &amp; Impulse within{" "}
+                    <strong>{Math.round(scoreGap)}</strong> pts
+                  </span>
+                  <span className="shrink-0 tabular-nums text-sky-300">
+                    {hesitation.remaining.toFixed(1)}s
+                  </span>
+                </div>
+              ) : activeRationalization ? (
+                <div className="shrink-0 rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/[0.07] px-2.5 py-1.5 text-[10px] italic leading-snug text-fuchsia-200">
+                  {activeRationalization}
+                </div>
+              ) : null}
+
+              {/* Compact Hindsight & Spatial Emotional Memory Strip */}
+              {(memoryEntries.length > 0 || emotionalMemory.length > 0) && (
                 <div className="flex shrink-0 flex-wrap items-center gap-1 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1">
                   <span className="mr-0.5 font-mono text-[8.5px] font-semibold uppercase tracking-wider text-zinc-500">
                     Memory:
                   </span>
-                  {memoryEntries.slice(0, 4).map((mem) => (
+                  {negativeHotspotsCount > 0 && (
+                    <span
+                      title="Spatial crash imprints causing somatic unease when returning to those areas"
+                      className="rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.2 font-mono text-[8.5px] text-rose-300"
+                    >
+                      {negativeHotspotsCount} Unease{" "}
+                      {negativeHotspotsCount === 1 ? "Zone" : "Zones"}
+                    </span>
+                  )}
+                  {positiveHotspotsCount > 0 && (
+                    <span
+                      title="Warm creative anchors left by past Flow states"
+                      className="rounded border border-teal-500/40 bg-teal-500/10 px-1.5 py-0.2 font-mono text-[8.5px] text-teal-300"
+                    >
+                      {positiveHotspotsCount} Flow{" "}
+                      {positiveHotspotsCount === 1 ? "Anchor" : "Anchors"}
+                    </span>
+                  )}
+                  {memoryEntries.slice(0, 3).map((mem) => (
                     <span
                       key={mem.nodeId}
                       title={`${mem.label} (${mem.nodeType}) — ${mem.interactions} contacts, ${mem.painfulContacts} painful hits`}
@@ -773,13 +892,17 @@ export function MindInspector({
                                 ? "border-emerald-500/35 bg-emerald-500/[0.06]"
                                 : entry.kind === "pattern"
                                   ? "border-sky-500/40 bg-sky-500/[0.08]"
-                                  : entry.kind === "override"
-                                    ? entry.patternTension
-                                      ? "border-amber-500/40 bg-amber-500/[0.07]"
-                                      : "border-fuchsia-500/35 bg-fuchsia-500/[0.06]"
-                                    : entry.kind === "event"
-                                      ? "border-rose-500/25 bg-rose-500/[0.04]"
-                                      : "border-zinc-800/80 bg-zinc-950/60"
+                                  : entry.kind === "dissonance"
+                                    ? "border-fuchsia-400/45 bg-fuchsia-500/[0.09]"
+                                    : entry.kind === "regret"
+                                      ? "border-rose-500/45 bg-rose-500/[0.08]"
+                                      : entry.kind === "override"
+                                        ? entry.patternTension
+                                          ? "border-amber-500/40 bg-amber-500/[0.07]"
+                                          : "border-fuchsia-500/35 bg-fuchsia-500/[0.06]"
+                                        : entry.kind === "event"
+                                          ? "border-rose-500/25 bg-rose-500/[0.04]"
+                                          : "border-zinc-800/80 bg-zinc-950/60"
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2 font-mono text-[9px]">
@@ -794,13 +917,17 @@ export function MindInspector({
                                       ? "text-emerald-300"
                                       : entry.kind === "pattern"
                                         ? "text-sky-300"
-                                        : entry.kind === "override"
-                                          ? entry.patternTension
-                                            ? "text-amber-300"
-                                            : "text-fuchsia-300"
-                                          : entry.kind === "event"
+                                        : entry.kind === "dissonance"
+                                          ? "text-fuchsia-300"
+                                          : entry.kind === "regret"
                                             ? "text-rose-300"
-                                            : "text-emerald-300"
+                                            : entry.kind === "override"
+                                              ? entry.patternTension
+                                                ? "text-amber-300"
+                                                : "text-fuchsia-300"
+                                              : entry.kind === "event"
+                                                ? "text-rose-300"
+                                                : "text-emerald-300"
                               }`}
                             >
                               {entry.kind === "passion"
@@ -811,13 +938,17 @@ export function MindInspector({
                                     ? "Social"
                                     : entry.kind === "pattern"
                                       ? "Pattern Learned"
-                                      : entry.kind === "override"
-                                        ? entry.patternTension
-                                          ? "Upbringing Override"
-                                          : "Override"
-                                        : entry.kind === "event"
-                                          ? "Event"
-                                          : "Rational"}
+                                      : entry.kind === "dissonance"
+                                        ? "Rationalization"
+                                        : entry.kind === "regret"
+                                          ? "Crash & Regret"
+                                          : entry.kind === "override"
+                                            ? entry.patternTension
+                                              ? "Upbringing Override"
+                                              : "Override"
+                                            : entry.kind === "event"
+                                              ? "Event"
+                                              : "Rational"}
                             </span>
                             {entry.patternTension && (
                               <span className="rounded bg-amber-500/15 px-1 py-0.2 text-[8px] font-semibold uppercase text-amber-300">
@@ -829,7 +960,13 @@ export function MindInspector({
                             {formatSimTime(entry.timestamp)}
                           </span>
                         </div>
-                        <p className="mt-0.5 leading-snug text-[10.5px] text-zinc-200">
+                        <p
+                          className={`mt-0.5 leading-snug text-[10.5px] ${
+                            entry.kind === "dissonance"
+                              ? "italic text-fuchsia-100"
+                              : "text-zinc-200"
+                          }`}
+                        >
                           {entry.summary}
                         </p>
                         {(entry.patternTension || entry.override) &&
@@ -1007,6 +1144,21 @@ export function MindInspector({
                 Familiar nodes emit deceptive allure before triggering a delayed
                 stress spike. After 2 painful hits, Rational flags them as known
                 traps.
+              </p>
+              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
+                <strong className="text-fuchsia-300">
+                  5. Foresight, Self-Deception &amp; Spatial Memory:
+                </strong>{" "}
+                Rational projects 2-step energy and crash risk for each action.
+                When Rational and Impulse scores fall within 12 points, the
+                entity hesitates and oscillates before committing. Risky
+                overrides spark contextual rationalizations and accumulate{" "}
+                <span className="text-rose-300">regret</span> &amp;{" "}
+                <span className="text-teal-300">self-awareness</span> when
+                crashes hit—leaving negative somatic imprints where crashes
+                occur and warm creative anchors where Flow emerges. A faint
+                dashed emerald line reveals what the entity knows is right
+                whenever Impulse pulls it off course.
               </p>
             </div>
           )}
