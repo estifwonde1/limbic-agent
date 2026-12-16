@@ -300,6 +300,46 @@ export interface CoreSelfBelief {
   updatedAt: number;
 }
 
+export type HeuristicPattern =
+  | "masked_trap_recognition"
+  | "resist_dopamine_low_energy"
+  | "resist_dopamine_withdrawal"
+  | "resist_frustration_relapse"
+  | "flow_stabilizes_withdrawal"
+  | "peer_stress_boundary"
+  | "caution_observed_hazard";
+
+export interface LearnedHeuristic {
+  id: string;
+  pattern: HeuristicPattern;
+  lesson: string;
+  /** Confidence weight [0..1] applied directly inside brain.ts and foresight.ts */
+  confidence: number;
+  /** Number of times this heuristic has been extracted or reinforced */
+  reinforcedCount: number;
+  /** Simulation timestamp (seconds) of most recent reinforcement */
+  updatedAt?: number;
+}
+
+export type VicariousObservationKind = "peer_flow" | "peer_crash";
+
+export interface VicariousObservation {
+  id: string;
+  kind: VicariousObservationKind;
+  peerId: string;
+  peerName: string;
+  /** Flow domain observed when a peer enters in_flow */
+  domain?: PassionDomain | null;
+  /** Spatial source of an observed peer crash */
+  sourcePosition?: Vec2;
+  /** Short label of the observed crash cause or domain node */
+  sourceLabel?: string;
+  /** Current observation salience [0..1], decays over time */
+  strength: number;
+  /** Simulation timestamp (seconds) when observed or reinforced */
+  timestamp: number;
+}
+
 export interface NeuroplasticityHistory {
   /** Cumulative seconds spent in Flow State */
   flowSeconds: number;
@@ -426,6 +466,8 @@ export interface ArbitrationResult {
   somaticUnease: number;
   /** Warm creative anchor strength [0..1] from Flow markers near entity */
   somaticWarmth: number;
+  /** Concise lesson label when a learned heuristic actively bolstered rational control or foresight */
+  appliedHeuristicLesson?: string | null;
 }
 
 export type DecisionLogKind =
@@ -435,6 +477,7 @@ export type DecisionLogKind =
   | "regret"
   | "defense"
   | "belief"
+  | "learning"
   | "event"
   | "pattern"
   | "flow"
@@ -559,6 +602,10 @@ export interface Entity {
   activeThought: string;
   /** Up to 3 evolving Core Self-Beliefs that subtly bias foresight & emotional appraisal */
   coreBeliefs: CoreSelfBelief[];
+  /** Metacognitive learned rules extracted from regret spikes, trap betrayals, and Flow insight */
+  learnedHeuristics: LearnedHeuristic[];
+  /** Active vicarious social observations of peers entering Flow or suffering crashes */
+  vicariousObservations: VicariousObservation[];
   /** Long-term Flow vs. Burnout neuroplasticity tracker governing baseline awareness & sensitivity drift */
   plasticity: NeuroplasticityHistory;
   /** Per-peer relational memory & trust map keyed by peerId */

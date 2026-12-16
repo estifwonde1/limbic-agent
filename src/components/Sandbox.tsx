@@ -29,6 +29,7 @@ export function Sandbox() {
   const [selectedTool, setSelectedTool] = useState<NodeType>("art");
   const [isPaused, setIsPaused] = useState(false);
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(1);
+  const [memoryRestored, setMemoryRestored] = useState(false);
 
   const isPausedRef = useRef(isPaused);
   const speedRef = useRef(speed);
@@ -40,6 +41,34 @@ export function Sandbox() {
   useEffect(() => {
     speedRef.current = speed;
   }, [speed]);
+
+  // Client-only cross-session hydration from localStorage (avoids SSR hydration mismatch)
+  useEffect(() => {
+    const sim = simRef.current;
+    if (!sim) return;
+    const res = sim.hydrateFromPersistence();
+    if (res.restored) {
+      setMemoryRestored(true);
+      setSnapshot(sim.getSnapshot());
+    }
+
+    const handleFlush = () => {
+      simRef.current?.flushPersistence();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        simRef.current?.flushPersistence();
+      }
+    };
+
+    window.addEventListener("beforeunload", handleFlush);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("beforeunload", handleFlush);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      simRef.current?.flushPersistence();
+    };
+  }, []);
 
   // Fixed-rate simulation loop + throttled React UI snapshot sync (~16Hz)
   useEffect(() => {
@@ -155,6 +184,12 @@ export function Sandbox() {
     syncSnapshotNow();
   }, [syncSnapshotNow]);
 
+  const handleWipeMemory = useCallback(() => {
+    simRef.current?.wipeMemory();
+    setMemoryRestored(false);
+    syncSnapshotNow();
+  }, [syncSnapshotNow]);
+
   return (
     <main className="flex h-screen max-h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
       {/* Compact Top Bar */}
@@ -234,11 +269,13 @@ export function Sandbox() {
         <div className="flex min-h-0 flex-col overflow-hidden lg:col-span-4">
           <MindInspector
             state={snapshot}
+            memoryRestored={memoryRestored}
             onSelectEntity={handleSelectEntity}
             onRemoveEntity={handleRemoveEntity}
             onUpbringingChange={handleUpbringingChange}
             onTuningChange={handleTuningChange}
             onResetTuning={handleResetTuning}
+            onWipeMemory={handleWipeMemory}
           />
         </div>
       </div>

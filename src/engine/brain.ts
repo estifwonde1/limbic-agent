@@ -5,6 +5,12 @@ import {
   type ForesightSimulationInput,
 } from "./foresight";
 import {
+  computeHeuristicModifiers,
+  HEURISTIC_TEMPLATES,
+  sampleVicariousCaution,
+  type HeuristicModifiers,
+} from "./learning";
+import {
   formatMemoryTriggerLabel,
   sampleSomaticField,
 } from "./memory";
@@ -21,6 +27,7 @@ import type {
   Drives,
   EmotionalMemory,
   HesitationState,
+  LearnedHeuristic,
   MindAction,
   MindDecision,
   NodeMemoryEntry,
@@ -34,6 +41,7 @@ import type {
   TuningParams,
   UpbringingArchetype,
   Vec2,
+  VicariousObservation,
   WorldNode,
 } from "./types";
 
@@ -693,6 +701,7 @@ export function buildActiveThought(params: {
   flowActive: boolean;
   flowDomain: PassionDomain | null;
   defenseMechanism?: DefenseMechanismState;
+  appliedHeuristicLesson?: string | null;
 }): string {
   const {
     cognitiveState,
@@ -707,6 +716,7 @@ export function buildActiveThought(params: {
     flowActive,
     flowDomain,
     defenseMechanism,
+    appliedHeuristicLesson,
   } = params;
 
   if (cognitiveState === "hesitating") {
@@ -766,7 +776,16 @@ export function buildActiveThought(params: {
   }
 
   if (patternTensionActive && tensionNodeLabel) {
-    return `Resisting pull toward trap ${tensionNodeLabel}; choosing ${formatActionLabel(
+    return appliedHeuristicLesson
+      ? `Rule "${appliedHeuristicLesson}" holding steady against ${tensionNodeLabel}.`
+      : `Resisting pull toward trap ${tensionNodeLabel}; choosing ${formatActionLabel(
+          rational.action,
+          rational.targetDomain
+        )}.`;
+  }
+
+  if (appliedHeuristicLesson && cognitiveState === "rational") {
+    return `Applying learned rule: "${appliedHeuristicLesson}" → ${formatActionLabel(
       rational.action,
       rational.targetDomain
     )}.`;
@@ -1069,7 +1088,9 @@ export function evaluateChaoticAllure(
   upbringing: UpbringingArchetype,
   nodeMemory: Record<string, NodeMemoryEntry>,
   habituation: Record<string, number>,
-  tuning: TuningParams
+  tuning: TuningParams,
+  trapRecognitionConfidence = 0,
+  vicariousCaution = 0
 ): ChaoticAllureEvaluation {
   const profile = UPBRINGING_PROFILES[upbringing];
   const d = distance(entityPos, node.position);
@@ -1083,17 +1104,25 @@ export function evaluateChaoticAllure(
   const stressNorm = drives.stress / 100;
   const boredomNorm = drives.boredom / 100;
 
+  // Learned trap recognition & vicarious crash caution pierce deceptive allure before contact
+  const heuristicDamp = clamp(1 - trapRecognitionConfidence * 0.44, 0.48, 1);
+  const vicariousDamp = clamp(1 - vicariousCaution * 0.36, 0.56, 1);
+
   const comfortComponent =
     node.perceivedComfort *
     profile.chaoticComfortWeight *
-    (1 + stressNorm * profile.stressFamiliarityAmplifier);
+    (1 + stressNorm * profile.stressFamiliarityAmplifier) *
+    heuristicDamp *
+    vicariousDamp;
 
   const curiosityComponent =
     node.curiosityPull *
     profile.chaoticCuriosityWeight *
     (1 + boredomNorm * 0.55 + (drives.curiosity / 100) * 0.25) *
     novelty *
-    (isFlaggedTrap ? 0.45 : 1.0);
+    (isFlaggedTrap ? 0.45 : 1.0) *
+    clamp(1 - trapRecognitionConfidence * 0.35, 0.55, 1) *
+    vicariousDamp;
 
   const ambientReach =
     upbringing === "chaotic"
@@ -1108,15 +1137,22 @@ export function evaluateChaoticAllure(
 
   let memoryFactor = 1.0;
   if (isFlaggedTrap) {
+    const learnedDiscount = clamp(1 - trapRecognitionConfidence * 0.38, 0.45, 1);
     memoryFactor =
       upbringing === "chaotic"
-        ? clamp(profile.trapMemoryDiscount + stressNorm * 0.18, 0.7, 1.06)
-        : profile.trapMemoryDiscount;
+        ? clamp(
+            (profile.trapMemoryDiscount + stressNorm * 0.18) * learnedDiscount,
+            0.38,
+            1.06
+          )
+        : profile.trapMemoryDiscount * learnedDiscount;
   } else if (
     painfulContacts === 1 &&
-    (upbringing === "secure" || upbringing === "avoidant")
+    (upbringing === "secure" ||
+      upbringing === "avoidant" ||
+      trapRecognitionConfidence >= 0.35)
   ) {
-    memoryFactor = 0.76;
+    memoryFactor = clamp(0.76 - trapRecognitionConfidence * 0.26, 0.42, 0.76);
   }
 
   const rawPull =
@@ -1369,6 +1405,7 @@ interface DomainEvaluation {
   isFlow: boolean;
   isFrustration: boolean;
   isCorePassion: boolean;
+  vicariousPeerName?: string;
 }
 
 function evaluateBestDomainNode(
@@ -1385,7 +1422,9 @@ function evaluateBestDomainNode(
   emotionalMemory: EmotionalMemory[],
   selfAwareness: number,
   coreBeliefs: CoreSelfBelief[] = [],
-  defenseMechanism: DefenseMechanismState = createIdleDefenseState()
+  defenseMechanism: DefenseMechanismState = createIdleDefenseState(),
+  heuristicMods?: HeuristicModifiers,
+  vicariousObservations: VicariousObservation[] = []
 ): DomainEvaluation | null {
   const profile = UPBRINGING_PROFILES[upbringing];
   const beliefMods = computeBeliefModifiers(coreBeliefs, drives);
@@ -1420,17 +1459,30 @@ function evaluateBestDomainNode(
       }
     }
 
-    // Spatial Emotional Memory: warm Flow anchors gently draw Rational back; crash imprints create unease
+    // Spatial Emotional Memory & Vicarious Peer Crash Caution
     const somatic = sampleSomaticField(node.position, emotionalMemory);
     const somaticBonus = somatic.warmth * 11.5;
     const somaticUneasePenalty =
       somatic.unease * (10 + (selfAwareness / 100) * 12);
+    const vicariousHazard = sampleVicariousCaution(
+      node.position,
+      vicariousObservations,
+      heuristicMods?.observedHazardCaution ?? 0
+    );
+    const vicariousCautionPenalty = vicariousHazard.caution * 10;
 
-    // Curiosity + affinity spark exploration of Domain Nodes
+    // Curiosity + affinity + vicarious peer Flow inspiration spark exploration of Domain Nodes
+    const vicariousFlowBoost =
+      (heuristicMods?.domainObservationBoost[domain] ?? 0) * 14.5;
+    const vicariousPeerName =
+      vicariousFlowBoost >= 3
+        ? heuristicMods?.domainObservationPeer[domain]
+        : undefined;
     const curiosityPull =
       (drives.curiosity * 0.58 + drives.boredom * 0.16) *
-      novelty *
-      affinity;
+        novelty *
+        affinity +
+      vicariousFlowBoost;
 
     // Mastery progression curve:
     // - < 20: frustration stress can deter low-persistence minds when stressed
@@ -1449,9 +1501,18 @@ function evaluateBestDomainNode(
       const frustrationResistance =
         (drives.stress * 0.26 + Math.max(0, 50 - drives.willpower) * 0.22) /
         profile.frustrationPersistence;
-      const gritBonus = upbringing === "strict" ? 10 : 4;
+      const gritBonus =
+        (upbringing === "strict" ? 10 : 4) +
+        (heuristicMods?.resistFrustrationRelapse ?? 0) * 10;
       masteryPull = gritBonus - frustrationResistance;
     }
+
+    // Learned heuristic: "Creative flow stabilizes withdrawal" strongly favors Flow domains under tension
+    const flowWithdrawalBonus =
+      (drives.tolerance >= 16 || drives.stress >= 42) &&
+      (isFlow || skill >= 20)
+        ? (heuristicMods?.flowStabilizesWithdrawal ?? 0) * (isFlow ? 16 : 9)
+        : 0;
 
     // Engagement hysteresis when already practicing this node and not exhausted
     const practiceHysteresis =
@@ -1486,12 +1547,14 @@ function evaluateBestDomainNode(
     const rawScore =
       (curiosityPull +
         masteryPull +
+        flowWithdrawalBonus +
         practiceHysteresis +
         somaticBonus +
         beliefDomainBonus +
         hyperfixationBonus -
         trapPenalty -
-        somaticUneasePenalty) *
+        somaticUneasePenalty -
+        vicariousCautionPenalty) *
       distFactor *
       energyScale;
 
@@ -1508,6 +1571,7 @@ function evaluateBestDomainNode(
         isFlow,
         isFrustration,
         isCorePassion,
+        vicariousPeerName,
       };
     }
   }
@@ -1546,7 +1610,9 @@ export function evaluateRationalMind(
   relationships: Record<string, RelationshipMemory> = {},
   coreBeliefs: CoreSelfBelief[] = [],
   defenseMechanism: DefenseMechanismState = createIdleDefenseState(),
-  regret = 0
+  regret = 0,
+  learnedHeuristics: LearnedHeuristic[] = [],
+  vicariousObservations: VicariousObservation[] = []
 ): {
   decision: MindDecision;
   restUtility: number;
@@ -1554,9 +1620,28 @@ export function evaluateRationalMind(
   flowDomain: PassionDomain | null;
   frustrationActive: boolean;
 } {
-  const knownTraps = nodes.filter(
-    (n) => nodeMemory[n.id]?.flaggedAsTrap === true
+  const heuristicMods = computeHeuristicModifiers(
+    learnedHeuristics,
+    drives,
+    vicariousObservations
   );
+
+  // Learned trap recognition lets Rational recognize masked traps earlier (even before 2 hits)
+  const knownTraps = nodes.filter((n) => {
+    const mem = nodeMemory[n.id];
+    if (mem?.flaggedAsTrap) return true;
+    if (n.type !== "chaotic") return false;
+    if (heuristicMods.trapRecognition >= 0.65) return true;
+    if (heuristicMods.trapRecognition >= 0.4 && (mem?.painfulContacts ?? 0) >= 1) {
+      return true;
+    }
+    const vic = sampleVicariousCaution(
+      n.position,
+      vicariousObservations,
+      heuristicMods.observedHazardCaution
+    );
+    return vic.caution >= 0.45;
+  });
   const escape = computeTrapEscapeTarget(
     entityPos,
     knownTraps,
@@ -1595,16 +1680,23 @@ export function evaluateRationalMind(
       delayedEffects,
       currentTime,
       coreBeliefs,
+      learnedHeuristics,
+      vicariousObservations,
       targetPeerTrust,
     });
 
-  // 1. Learned Trap Avoidance
+  // 1. Learned Trap Avoidance (widens anticipation radius as masked-trap confidence grows)
+  const trapAnticipationScale = 1.12 + heuristicMods.trapRecognition * 0.24;
   const inKnownTrapZone =
     escape.activeTrap !== null &&
-    escape.nearestDist < escape.activeTrap.influenceRadius * 1.12;
+    escape.nearestDist < escape.activeTrap.influenceRadius * trapAnticipationScale;
 
   const trapEscapeScore = inKnownTrapZone
-    ? clamp(64 + drives.stress * 0.36, 0, 100)
+    ? clamp(
+        64 + drives.stress * 0.36 + heuristicMods.trapRecognition * 12,
+        0,
+        100
+      )
     : 0;
 
   // 2. Steep Comfort/Rest utility
@@ -1639,6 +1731,7 @@ export function evaluateRationalMind(
       restUtility +
         restHysteresis +
         somaticRecoveryBoost +
+        heuristicMods.activeLowEnergyResist * 10 +
         (defenseMechanism.active === "withdrawal"
           ? 9 * defenseMechanism.intensity
           : 0) -
@@ -1689,7 +1782,9 @@ export function evaluateRationalMind(
     emotionalMemory,
     selfAwareness,
     coreBeliefs,
-    defenseMechanism
+    defenseMechanism,
+    heuristicMods,
+    vicariousObservations
   );
 
   let domainDecision: MindDecision | null = null;
@@ -1732,10 +1827,14 @@ export function evaluateRationalMind(
         reason = `Building ${spec.label} mastery (${Math.round(bestDomain.skill)}%) toward Flow State (35%).`;
       } else if (bestDomain.isCorePassion) {
         reason = `Drawn to Core Passion: ${spec.label} (${Math.round(bestDomain.skill)}%) at ${bestDomain.node.label}.`;
+      } else if (bestDomain.isFlow && drives.tolerance >= 16 && heuristicMods.flowStabilizesWithdrawal >= 0.3) {
+        reason = `Learned rule: seeking ${spec.flowLabel} at ${bestDomain.node.label} to stabilize withdrawal.`;
       } else if (bestDomain.isFlow && targetSomatic.warmth > 0.25) {
         reason = `Warm Flow anchor at ${bestDomain.node.label} — seeking ${spec.flowLabel} (${Math.round(bestDomain.skill)}%).`;
       } else if (bestDomain.isFlow) {
         reason = `Seeking ${spec.flowLabel} at ${bestDomain.node.label} (skill ${Math.round(bestDomain.skill)}%).`;
+      } else if (bestDomain.vicariousPeerName) {
+        reason = `Observed ${bestDomain.vicariousPeerName} in ${spec.label} Flow — curiosity drawn to ${bestDomain.node.label}.`;
       } else {
         reason = `Curiosity (${Math.round(drives.curiosity)}%) exploring ${bestDomain.node.label} (${Math.round(bestDomain.novelty * 100)}% novel).`;
       }
@@ -1858,13 +1957,16 @@ export function evaluateRationalMind(
     trapEscapeScore >= (distrustedAvoidDecision?.score ?? 0)
   ) {
     const mem = nodeMemory[escape.activeTrap.id];
-    const hits = mem?.painfulContacts ?? 2;
+    const hits = mem?.painfulContacts ?? 0;
+    const preContactSpot = !mem?.flaggedAsTrap && heuristicMods.trapRecognition >= 0.4;
     chosenRational = {
       action: "avoid_trap",
       targetNodeId: escape.activeTrap.id,
       targetPosition: escape.target,
       score: trapEscapeScore,
-      reason: `Learned pattern: high stress cost at ${escape.activeTrap.label} (${hits} painful contacts). Moving away.`,
+      reason: preContactSpot
+        ? `Learned rule: recognized masked trap ${escape.activeTrap.label} before contact — steering clear.`
+        : `Learned pattern: high stress cost at ${escape.activeTrap.label} (${hits || 2} painful contacts). Moving away.`,
       foresight: projectFor("avoid_trap", escape.target, escape.activeTrap),
     };
   } else if (
@@ -1986,7 +2088,9 @@ export function evaluateImpulseMind(
   currentTime?: number,
   coreBeliefs: CoreSelfBelief[] = [],
   defenseMechanism: DefenseMechanismState = createIdleDefenseState(),
-  relationships: Record<string, RelationshipMemory> = {}
+  relationships: Record<string, RelationshipMemory> = {},
+  learnedHeuristics: LearnedHeuristic[] = [],
+  vicariousObservations: VicariousObservation[] = []
 ): {
   decision: MindDecision;
   cue: CueTemptation;
@@ -1994,6 +2098,11 @@ export function evaluateImpulseMind(
   allureStrength: number;
 } {
   const profile = UPBRINGING_PROFILES[upbringing];
+  const heuristicMods = computeHeuristicModifiers(
+    learnedHeuristics,
+    drives,
+    vicariousObservations
+  );
   const knownTraps = nodes.filter(
     (n) => nodeMemory[n.id]?.flaggedAsTrap === true
   );
@@ -2046,6 +2155,8 @@ export function evaluateImpulseMind(
       delayedEffects,
       currentTime,
       coreBeliefs,
+      learnedHeuristics,
+      vicariousObservations,
       targetPeerTrust,
     });
 
@@ -2060,7 +2171,13 @@ export function evaluateImpulseMind(
 
   // Candidate A: Familiar / Chaotic Node Allure
   let bestChaotic: ChaoticAllureEvaluation | null = null;
+  let bestChaoticVicarious = 0;
   for (const node of chaoticNodes) {
+    const vic = sampleVicariousCaution(
+      node.position,
+      vicariousObservations,
+      heuristicMods.observedHazardCaution
+    );
     const evalResult = evaluateChaoticAllure(
       entityPos,
       node,
@@ -2068,10 +2185,13 @@ export function evaluateImpulseMind(
       upbringing,
       nodeMemory,
       habituation,
-      tuning
+      tuning,
+      heuristicMods.trapRecognition,
+      vic.caution
     );
     if (!bestChaotic || evalResult.urgeScore > bestChaotic.urgeScore) {
       bestChaotic = evalResult;
+      bestChaoticVicarious = vic.caution;
     }
   }
 
@@ -2088,13 +2208,18 @@ export function evaluateImpulseMind(
       (upbringing === "chaotic"
         ? nodeSomatic.unease * 4
         : nodeSomatic.unease * 12) * denialRegretDiscount;
+    // Learned trap heuristic & vicarious peer crash caution visibly brake impulsive chaotic pull
+    const learnedTrapBrake =
+      (heuristicMods.trapRecognition * 16 + bestChaoticVicarious * 14) *
+      (defenseMechanism.active === "denial" ? 0.65 : 1.0);
 
     const urgeScore = clamp(
       (bestChaotic.urgeScore +
         negativeInertiaBoost +
         rebellionBoost -
         regretBrake -
-        somaticRecoil) *
+        somaticRecoil -
+        learnedTrapBrake) *
         flowCalmFactor *
         positiveInertiaCalm *
         defenseImpulseScale,
@@ -2162,7 +2287,24 @@ export function evaluateImpulseMind(
   if (bestReward) {
     const d = distance(entityPos, bestReward.position);
     const insideReward = d <= bestReward.radius + 10;
-    const cue = computeCueTemptation(entityPos, bestReward, upbringing);
+    const rawCue = computeCueTemptation(entityPos, bestReward, upbringing);
+    // Learned heuristic: "Resist dopamine cues when energy < 40%" directly blunts cue temptation multiplier
+    const dampedCueMultiplier = clamp(
+      1 +
+        (rawCue.multiplier - 1) *
+          (1 - heuristicMods.activeLowEnergyResist * 0.58),
+      1,
+      2.5
+    );
+    const cue: CueTemptation = {
+      ...rawCue,
+      multiplier: dampedCueMultiplier,
+    };
+    const rewardVicarious = sampleVicariousCaution(
+      bestReward.position,
+      vicariousObservations,
+      heuristicMods.observedHazardCaution
+    );
 
     const acuteStressBoost = drives.stress > 42 ? (drives.stress - 42) * 0.32 : 0;
     const boredomBoost =
@@ -2170,22 +2312,34 @@ export function evaluateImpulseMind(
         ? (drives.boredom - 32) * 0.36 * tuning.boredomSensitivity
         : 0;
     // Frustration while learning a low-skill (<20) domain tempts quitting for Cheap Dopamine!
+    // Learned grit heuristic dampens the urge to relapse during early skill friction
     const frustrationEscapeBoost = frustrationActive
-      ? (18 + drives.stress * 0.25) / profile.frustrationPersistence
+      ? ((18 + drives.stress * 0.25) / profile.frustrationPersistence) *
+        (1 - heuristicMods.resistFrustrationRelapse * 0.55)
       : 0;
     // Lingering negative emotional inertia subtly nudges escapist craving
     const negativeInertiaCrave =
       emotionalInertia < -0.15 ? -emotionalInertia * 5.5 : 0;
 
+    const learnedRewardBrake =
+      (heuristicMods.activeLowEnergyResist * 18 +
+        (neuro.withdrawalActive || drives.tolerance >= 20
+          ? heuristicMods.resistWithdrawal * 15 +
+            heuristicMods.flowStabilizesWithdrawal * 10
+          : 0) +
+        rewardVicarious.caution * 14) *
+      (defenseMechanism.active === "denial" ? 0.65 : 1.0);
+
     const rawBase = Math.max(
-      12,
+      10,
       (neuro.cravingLevel +
         acuteStressBoost +
         boredomBoost +
         frustrationEscapeBoost +
         negativeInertiaCrave) *
         profile.rewardCravingScale -
-        regretBrake
+        regretBrake -
+        learnedRewardBrake
     );
     const rewardCooldownFactor = bestReward.cooldown > 0 ? 0.62 : 1.0;
     const rewardExhaustionDamp = drives.energy < 22 ? 0.58 : 1.0;
@@ -2317,12 +2471,14 @@ export function evaluateImpulseMind(
       const hab = habituation[peer.id] ?? 0;
       const rel = relationships[peer.id];
       const trustBrake = rel && rel.trust < -0.35 ? 0.72 : 1.0;
+      const boundaryBrake = 1 - heuristicMods.peerStressBoundary * 0.48;
       const proximity = clamp(1 - d / 380, 0.2, 1);
       const peerPull = clamp(
         ((peer.stress - 32) * 0.92 + drives.stress * 0.25) *
           proximity *
           (1 - hab * 0.35) *
           trustBrake *
+          boundaryBrake *
           tuning.impulsivity,
         0,
         92
@@ -2460,6 +2616,8 @@ export interface ArbitrateInput {
   stressSensitivity?: number;
   relationships?: Record<string, RelationshipMemory>;
   coreBeliefs?: CoreSelfBelief[];
+  learnedHeuristics?: LearnedHeuristic[];
+  vicariousObservations?: VicariousObservation[];
   socialState?: SocialState;
   previousDefense?: DefenseMechanismState;
   dt?: number;
@@ -2502,10 +2660,18 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     stressSensitivity = UPBRINGING_PROFILES[upbringing].stressSensitivity,
     relationships = {},
     coreBeliefs = [],
+    learnedHeuristics = [],
+    vicariousObservations = [],
     socialState,
     previousDefense,
     dt = 0,
   } = input;
+
+  const heuristicMods = computeHeuristicModifiers(
+    learnedHeuristics,
+    drives,
+    vicariousObservations
+  );
 
   const neuro = evaluateNeuroState(
     drives,
@@ -2565,7 +2731,9 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     relationships,
     coreBeliefs,
     defenseMechanism,
-    regret
+    regret,
+    learnedHeuristics,
+    vicariousObservations
   );
 
   const {
@@ -2598,7 +2766,9 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     currentTime,
     coreBeliefs,
     defenseMechanism,
-    relationships
+    relationships,
+    learnedHeuristics,
+    vicariousObservations
   );
 
   const isChaoticImpulse =
@@ -2658,27 +2828,93 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
           ? 8 * defenseMechanism.intensity
           : 0;
 
+  // Learned Heuristics: directly bolster executive willpower against the exact past mistake Impulse is attempting
+  const isRewardImpulse =
+    impulse.action === "seek_reward" || impulse.action === "consume_reward";
+  const isSocialImpulse =
+    impulse.action === "social_drift" || impulse.action === "social_seek";
+
+  let heuristicControlBonus = 0;
+  let appliedHeuristicLesson: string | null = null;
+  const denialHeuristicScale =
+    defenseMechanism.active === "denial" ? 0.65 : 1.0;
+
+  if (isChaoticImpulse && heuristicMods.trapRecognition > 0) {
+    heuristicControlBonus += 18 * heuristicMods.trapRecognition * denialHeuristicScale;
+    appliedHeuristicLesson = HEURISTIC_TEMPLATES.masked_trap_recognition.lesson;
+  } else if (
+    isRewardImpulse &&
+    drives.energy < 40 &&
+    heuristicMods.activeLowEnergyResist > 0
+  ) {
+    heuristicControlBonus +=
+      20 * heuristicMods.activeLowEnergyResist * denialHeuristicScale;
+    appliedHeuristicLesson = HEURISTIC_TEMPLATES.resist_dopamine_low_energy.lesson;
+  } else if (
+    isRewardImpulse &&
+    (neuro.withdrawalActive || drives.tolerance >= 20) &&
+    heuristicMods.flowStabilizesWithdrawal > 0 &&
+    (rational.action === "seek_domain" || rational.action === "practice_domain")
+  ) {
+    heuristicControlBonus +=
+      16 * heuristicMods.flowStabilizesWithdrawal * denialHeuristicScale;
+    appliedHeuristicLesson = HEURISTIC_TEMPLATES.flow_stabilizes_withdrawal.lesson;
+  } else if (
+    isRewardImpulse &&
+    (neuro.withdrawalActive || drives.tolerance >= 20) &&
+    heuristicMods.resistWithdrawal > 0
+  ) {
+    heuristicControlBonus += 16 * heuristicMods.resistWithdrawal * denialHeuristicScale;
+    appliedHeuristicLesson = HEURISTIC_TEMPLATES.resist_dopamine_withdrawal.lesson;
+  } else if (
+    isRewardImpulse &&
+    frustrationActive &&
+    heuristicMods.resistFrustrationRelapse > 0
+  ) {
+    heuristicControlBonus +=
+      15 * heuristicMods.resistFrustrationRelapse * denialHeuristicScale;
+    appliedHeuristicLesson = HEURISTIC_TEMPLATES.resist_frustration_relapse.lesson;
+  } else if (
+    impulse.action === "social_seek" &&
+    heuristicMods.peerStressBoundary > 0
+  ) {
+    heuristicControlBonus += 15 * heuristicMods.peerStressBoundary * denialHeuristicScale;
+    appliedHeuristicLesson = HEURISTIC_TEMPLATES.peer_stress_boundary.lesson;
+  }
+
+  if (impulse.targetPosition && vicariousObservations.length > 0) {
+    const vicImpulse = sampleVicariousCaution(
+      impulse.targetPosition,
+      vicariousObservations,
+      heuristicMods.observedHazardCaution
+    );
+    if (vicImpulse.caution > 0.2) {
+      heuristicControlBonus +=
+        12 * vicImpulse.caution * (1 + heuristicMods.observedHazardCaution * 0.4);
+      if (!appliedHeuristicLesson && heuristicMods.observedHazardCaution > 0) {
+        appliedHeuristicLesson = HEURISTIC_TEMPLATES.caution_observed_hazard.lesson;
+      }
+    }
+  }
+
   const effectiveWillpower = clamp(
     neuro.effectiveWillpower +
       awarenessControlBonus +
       inertiaControlShift +
       regretCautionBonus +
-      defenseWillpowerShift,
+      defenseWillpowerShift +
+      heuristicControlBonus,
     5,
-    95
+    98
   );
 
   const controlThreshold = clamp(
     effectiveWillpower + hysteresis + survivalFloorBoost + flowFocusBoost,
     8,
-    96
+    98
   );
   const overrideMargin = impulse.score - controlThreshold;
 
-  const isRewardImpulse =
-    impulse.action === "seek_reward" || impulse.action === "consume_reward";
-  const isSocialImpulse =
-    impulse.action === "social_drift" || impulse.action === "social_seek";
   const isStrongImpulse =
     ((isRewardImpulse || isChaoticImpulse || isSocialImpulse) &&
       impulse.score >= 28) ||
@@ -2749,6 +2985,7 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     flowActive: effectiveFlowActive,
     flowDomain: effectiveFlowActive ? flowDomain : null,
     defenseMechanism,
+    appliedHeuristicLesson: !isOverride && mindsConflict ? appliedHeuristicLesson : null,
   });
 
   return {
@@ -2790,6 +3027,7 @@ export function arbitrateMinds(input: ArbitrateInput): ArbitrationResult {
     somaticValence: somaticSample.valence,
     somaticUnease: somaticSample.unease,
     somaticWarmth: somaticSample.warmth,
+    appliedHeuristicLesson: !isOverride && mindsConflict ? appliedHeuristicLesson : null,
   };
 }
 

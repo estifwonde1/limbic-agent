@@ -15,6 +15,7 @@ import {
   UPBRINGING_PROFILES,
 } from "@/engine/brain";
 import { EMOTION_LABELS } from "@/engine/emotion";
+import { METACOGNITIVE_AWARENESS_THRESHOLD } from "@/engine/learning";
 import { formatMemoryTriggerLabel } from "@/engine/memory";
 import { summarizePeerTrust } from "@/engine/relationships";
 import type {
@@ -28,11 +29,13 @@ import type {
 
 interface MindInspectorProps {
   state: SimulationState;
+  memoryRestored?: boolean;
   onSelectEntity: (entityId: string) => void;
   onRemoveEntity: (entityId: string) => void;
   onUpbringingChange: (entityId: string, upbringing: UpbringingArchetype) => void;
   onTuningChange: (partial: Partial<TuningParams>) => void;
   onResetTuning: () => void;
+  onWipeMemory: () => void;
 }
 
 type InspectorTab = "decision" | "tune" | "guide";
@@ -192,11 +195,13 @@ function formatSimTime(seconds: number): string {
 
 export function MindInspector({
   state,
+  memoryRestored = false,
   onSelectEntity,
   onRemoveEntity,
   onUpbringingChange,
   onTuningChange,
   onResetTuning,
+  onWipeMemory,
 }: MindInspectorProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>("decision");
 
@@ -225,6 +230,8 @@ export function MindInspector({
     defenseMechanism,
     activeThought,
     coreBeliefs,
+    learnedHeuristics,
+    vicariousObservations,
     plasticity,
     relationships,
     hesitation,
@@ -416,6 +423,39 @@ export function MindInspector({
           {knownTrapsCount > 0 && (
             <span className="rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5">
               Traps: <strong className="text-rose-300">{knownTrapsCount}</strong>
+            </span>
+          )}
+
+          {learnedHeuristics.length > 0 && (
+            <span
+              title={`Learned Rules (${learnedHeuristics.length}):\n${learnedHeuristics
+                .map(
+                  (h) =>
+                    `• ${h.lesson} (${Math.round(h.confidence * 100)}%, ×${
+                      h.reinforcedCount
+                    })`
+                )
+                .join("\n")}`}
+              className="rounded border border-indigo-500/45 bg-indigo-500/12 px-1.5 py-0.5 text-indigo-200"
+            >
+              RULES: <strong>{learnedHeuristics.length}</strong>
+            </span>
+          )}
+
+          {vicariousObservations.length > 0 && (
+            <span
+              title={`Social Observations (${vicariousObservations.length}):\n${vicariousObservations
+                .map((o) =>
+                  o.kind === "peer_flow" && o.domain
+                    ? `• Saw ${o.peerName} in ${DOMAIN_SPECS[o.domain].label} Flow (${Math.round(
+                        o.strength * 100
+                      )}%)`
+                    : `• Saw ${o.peerName} crash (${o.sourceLabel ?? "hazard"})`
+                )
+                .join("\n")}`}
+              className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 text-cyan-200"
+            >
+              OBS: <strong>{vicariousObservations.length}</strong>
             </span>
           )}
 
@@ -1002,6 +1042,112 @@ export function MindInspector({
                 </div>
               ) : null}
 
+              {/* Compact Learned Rules & Observational Learning Strip */}
+              <div className="shrink-0 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5">
+                <div className="flex items-center justify-between gap-1.5 font-mono text-[8.5px]">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="font-semibold uppercase tracking-wider text-indigo-300">
+                      Learned Rules
+                    </span>
+                    <span className="tabular-nums text-zinc-500">
+                      {learnedHeuristics.length}
+                    </span>
+                    {arbitration.appliedHeuristicLesson && (
+                      <span
+                        title={`Active rule aiding restraint: ${arbitration.appliedHeuristicLesson}`}
+                        className="truncate rounded border border-indigo-500/45 bg-indigo-500/15 px-1 py-0.2 text-[8px] text-indigo-200"
+                      >
+                        ACTIVE
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {vicariousObservations.slice(0, 2).map((obs) => (
+                      <span
+                        key={obs.id}
+                        title={
+                          obs.kind === "peer_flow" && obs.domain
+                            ? `Vicarious Flow: saw ${obs.peerName} in ${DOMAIN_SPECS[obs.domain].label} Flow`
+                            : `Vicarious Caution: saw ${obs.peerName} crash (${obs.sourceLabel ?? "hazard"})`
+                        }
+                        className={`rounded border px-1 py-0.2 text-[8px] ${
+                          obs.kind === "peer_flow"
+                            ? "border-teal-500/40 bg-teal-500/10 text-teal-300"
+                            : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                        }`}
+                      >
+                        {obs.kind === "peer_flow" && obs.domain
+                          ? `Saw ${obs.peerName} ${DOMAIN_SPECS[obs.domain].shortLabel}`
+                          : `Avoid ${obs.peerName} Crash`}
+                      </span>
+                    ))}
+                    <span
+                      className={
+                        selfAwareness >= METACOGNITIVE_AWARENESS_THRESHOLD
+                          ? "text-teal-400/90"
+                          : "text-zinc-500"
+                      }
+                    >
+                      {selfAwareness >= METACOGNITIVE_AWARENESS_THRESHOLD
+                        ? "Lucid"
+                        : `<${METACOGNITIVE_AWARENESS_THRESHOLD}% Aware`}
+                    </span>
+                  </div>
+                </div>
+
+                {learnedHeuristics.length === 0 ? (
+                  <p className="mt-0.5 truncate text-[9.5px] text-zinc-500">
+                    {selfAwareness >= METACOGNITIVE_AWARENESS_THRESHOLD
+                      ? "Ready — extracts rules from regret spikes, trap betrayals & Flow."
+                      : `Build self-awareness to ${METACOGNITIVE_AWARENESS_THRESHOLD}% to extract rules from mistakes.`}
+                  </p>
+                ) : (
+                  <div className="mt-1 space-y-1">
+                    {learnedHeuristics.slice(0, 3).map((h) => {
+                      const pct = Math.round(h.confidence * 100);
+                      const isActive =
+                        arbitration.appliedHeuristicLesson === h.lesson;
+                      return (
+                        <div
+                          key={h.id}
+                          title={`${h.lesson} · Confidence ${pct}% · Reinforced ×${h.reinforcedCount}`}
+                          className="flex items-center justify-between gap-2 text-[9.5px]"
+                        >
+                          <span
+                            className={`min-w-0 truncate ${
+                              isActive
+                                ? "font-medium text-indigo-200"
+                                : "text-zinc-300"
+                            }`}
+                          >
+                            {h.lesson}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1.5 font-mono text-[8.5px]">
+                            <span className="text-zinc-500">
+                              ×{h.reinforcedCount}
+                            </span>
+                            <div className="h-1 w-10 overflow-hidden rounded-full bg-zinc-800">
+                              <div
+                                className="h-full rounded-full bg-indigo-400 transition-all duration-150"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="w-7 text-right tabular-nums text-indigo-300">
+                              {pct}%
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {learnedHeuristics.length > 3 && (
+                      <div className="font-mono text-[8px] text-zinc-500">
+                        +{learnedHeuristics.length - 3} more rules stored
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* Compact Hindsight & Spatial Emotional Memory Strip */}
               {(memoryEntries.length > 0 || emotionalMemory.length > 0) && (
                 <div className="flex shrink-0 flex-wrap items-center gap-1 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1">
@@ -1103,7 +1249,9 @@ export function MindInspector({
                                         ? "border-amber-400/45 bg-amber-500/[0.08]"
                                         : entry.kind === "belief"
                                           ? "border-cyan-400/45 bg-cyan-500/[0.08]"
-                                          : entry.kind === "override"
+                                          : entry.kind === "learning"
+                                            ? "border-indigo-400/45 bg-indigo-500/[0.08]"
+                                            : entry.kind === "override"
                                         ? entry.patternTension
                                           ? "border-amber-500/40 bg-amber-500/[0.07]"
                                           : "border-fuchsia-500/35 bg-fuchsia-500/[0.06]"
@@ -1132,7 +1280,9 @@ export function MindInspector({
                                               ? "text-amber-300"
                                               : entry.kind === "belief"
                                                 ? "text-cyan-300"
-                                                : entry.kind === "override"
+                                                : entry.kind === "learning"
+                                                  ? "text-indigo-300"
+                                                  : entry.kind === "override"
                                               ? entry.patternTension
                                                 ? "text-amber-300"
                                                 : "text-fuchsia-300"
@@ -1157,7 +1307,9 @@ export function MindInspector({
                                             ? "Defense"
                                             : entry.kind === "belief"
                                               ? "Core Belief"
-                                              : entry.kind === "override"
+                                              : entry.kind === "learning"
+                                                ? "Learning"
+                                                : entry.kind === "override"
                                             ? entry.patternTension
                                               ? "Upbringing Override"
                                               : "Override"
@@ -1292,6 +1444,30 @@ export function MindInspector({
                     onTuningChange({ boredomSensitivity })
                   }
                 />
+
+                {/* Cross-Session Memory & Neuroplasticity Persistence Status */}
+                <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
+                      Persisted Memory
+                    </span>
+                    <span className="font-mono text-[9px] text-indigo-300/90">
+                      {memoryRestored ? "Restored · Auto-save" : "Auto-save (3s)"}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[9px] text-zinc-400">
+                    <span>
+                      {learnedHeuristics.length} rules · {coreBeliefs.length}{" "}
+                      beliefs
+                    </span>
+                    <span className="tabular-nums text-zinc-500">
+                      Drift A{plasticity.awarenessDrift >= 0 ? "+" : ""}
+                      {plasticity.awarenessDrift.toFixed(1)} · S
+                      {plasticity.sensitivityDrift >= 0 ? "+" : ""}
+                      {plasticity.sensitivityDrift.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
               </div>
 
               <div className="flex shrink-0 gap-1.5">
@@ -1301,6 +1477,14 @@ export function MindInspector({
                   className="flex-1 rounded-md border border-zinc-800 bg-zinc-950/70 py-1.5 font-mono text-[11px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200"
                 >
                   Reset Sliders
+                </button>
+                <button
+                  type="button"
+                  onClick={onWipeMemory}
+                  title="Clear localStorage persistence and reset all learned heuristics, core beliefs, skills, and neuroplasticity drift"
+                  className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 font-mono text-[11px] text-amber-200 transition-colors hover:border-amber-400/60 hover:bg-amber-500/15"
+                >
+                  Wipe Memory
                 </button>
                 {entities.length > 1 && (
                   <button
@@ -1374,6 +1558,23 @@ export function MindInspector({
                 occur and warm creative anchors where Flow emerges. A faint
                 dashed emerald line reveals what the entity knows is right
                 whenever Impulse pulls it off course.
+              </p>
+              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
+                <strong className="text-indigo-300">
+                  6. Metacognitive Rules, Social Learning &amp; Persistence:
+                </strong>{" "}
+                Once self-awareness passes{" "}
+                <span className="text-teal-200">
+                  {METACOGNITIVE_AWARENESS_THRESHOLD}%
+                </span>
+                , delayed regret spikes, masked-trap betrayals, and Flow relief
+                extract &amp; reinforce concrete heuristics that directly sharpen
+                foresight and willpower against repeat mistakes. Peers within
+                perception radius also learn vicariously—gaining curiosity toward
+                observed Flow domains and caution near peer crashes. Rules,
+                beliefs, skills, and neuroplasticity drift auto-save across
+                reloads (use <span className="text-amber-200">Wipe Memory</span>{" "}
+                in Tune to clear).
               </p>
             </div>
           )}

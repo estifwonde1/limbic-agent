@@ -36,11 +36,28 @@ import {
 } from "./brain";
 import { appraiseEmotion } from "./emotion";
 import {
+  decayVicariousObservations,
+  learnFromFlowStabilization,
+  learnFromMaskedTrapBetrayal,
+  learnFromRegretSpike,
+  OBSERVATION_PERCEPTION_RADIUS,
+  recordVicariousCrashObservation,
+  recordVicariousFlowObservation,
+  VICARIOUS_CAUTION_RADIUS,
+} from "./learning";
+import {
   createEmotionalMemory,
   decayEmotionalMemories,
   recordEmotionalMemory,
   sampleSomaticField,
 } from "./memory";
+import {
+  clearPersistedMindMemory,
+  createDebouncedPersistenceSaver,
+  loadPersistedMindMemory,
+  type DebouncedPersistenceController,
+  type PersistedEntityMemory,
+} from "./persistence";
 import {
   decayRelationshipMemories,
   updateRelationshipMemory,
@@ -154,6 +171,8 @@ interface EntityRuntimeTracker {
   lastScheduledRegretTime: number;
   lastLoggedDefense: DefenseMechanismType;
   lastDefenseLogTime: number;
+  lastVicariousFlowNotice: Record<string, number>;
+  lastVicariousCrashNotice: Record<string, number>;
   wasInFlow: boolean;
   trailSampleAccum: number;
 }
@@ -182,6 +201,8 @@ function createEmptyTracker(): EntityRuntimeTracker {
     lastScheduledRegretTime: -10,
     lastLoggedDefense: "none",
     lastDefenseLogTime: -10,
+    lastVicariousFlowNotice: {},
+    lastVicariousCrashNotice: {},
     wasInFlow: false,
     trailSampleAccum: 0,
   };
@@ -229,6 +250,9 @@ export class AutonomousSimulation {
     rhythm: 0,
   };
   private trackers = new Map<string, EntityRuntimeTracker>();
+  private persistence: DebouncedPersistenceController =
+    createDebouncedPersistenceSaver();
+  private persistenceEnabled = false;
 
   constructor(
     config: Partial<SimulationConfig> = {},
@@ -330,6 +354,8 @@ export class AutonomousSimulation {
       stressSensitivity: spec.stressSensitivity,
       relationships: {},
       coreBeliefs: initialBeliefs,
+      learnedHeuristics: [],
+      vicariousObservations: [],
       socialState: initialSocialState,
       previousDefense: createIdleDefenseState(),
     });
@@ -379,6 +405,8 @@ export class AutonomousSimulation {
       defenseMechanism: arbitration.defenseMechanism,
       activeThought: arbitration.thought,
       coreBeliefs: initialBeliefs,
+      learnedHeuristics: [],
+      vicariousObservations: [],
       plasticity: initialPlasticity,
       relationships: {},
       hesitation: createIdleHesitation(),
@@ -510,6 +538,8 @@ export class AutonomousSimulation {
       stressSensitivity: entity.stressSensitivity,
       relationships: entity.relationships,
       coreBeliefs: entity.coreBeliefs,
+      learnedHeuristics: entity.learnedHeuristics,
+      vicariousObservations: entity.vicariousObservations,
       socialState: entity.socialState,
       previousDefense: entity.defenseMechanism,
     });
@@ -561,6 +591,7 @@ export class AutonomousSimulation {
       );
     }
 
+    this.schedulePersistenceSave();
     return entity;
   }
 
@@ -577,6 +608,7 @@ export class AutonomousSimulation {
     if (this.state.selectedEntityId === entityId) {
       this.state.selectedEntityId = this.state.entities[0]?.id ?? "";
     }
+    this.schedulePersistenceSave();
     return true;
   }
 
@@ -670,6 +702,8 @@ export class AutonomousSimulation {
       stressSensitivity: entity.stressSensitivity,
       relationships: entity.relationships,
       coreBeliefs: entity.coreBeliefs,
+      learnedHeuristics: entity.learnedHeuristics,
+      vicariousObservations: entity.vicariousObservations,
       socialState: entity.socialState,
       previousDefense: entity.defenseMechanism,
     });
@@ -707,6 +741,279 @@ export class AutonomousSimulation {
       "event",
       `Upbringing switched to ${spec.label} — ${spec.tagline}.`
     );
+    this.schedulePersistenceSave();
+  }
+
+  /**
+   * Client-side cross-session hydration from localStorage.
+   * Restores each entity's learned heuristics, core beliefs, skills, affinities, and neuroplasticity drift.
+   */
+  public hydrateFromPersistence(): {
+    restored: boolean;
+    entityCount: number;
+    savedAt: number | null;
+  } {
+    this.persistenceEnabled = true;
+    const persisted = loadPersistedMindMemory();
+    if (!persisted || persisted.entities.length === 0) {
+      return { restored: false, entityCount: 0, savedAt: null };
+    }
+
+    const profiles = persisted.entities.slice(0, this.config.maxEntities);
+    for (let i = 0; i < profiles.length; i++) {
+      const profile = profiles[i];
+      let target = this.state.entities[i];
+      if (!target) {
+        const spawned = this.spawnEntity(profile.upbringing);
+        if (!spawned) continue;
+        target = spawned;
+      }
+      this.applyPersistedProfile(target, profile);
+    }
+
+    if (this.state.entities[0]) {
+      this.state.selectedEntityId = this.state.entities[0].id;
+    }
+
+    return {
+      restored: true,
+      entityCount: profiles.length,
+      savedAt: persisted.savedAt,
+    };
+  }
+
+  private applyPersistedProfile(
+    entity: Entity,
+    profile: PersistedEntityMemory
+  ): void {
+    const spec = UPBRINGING_PROFILES[profile.upbringing];
+    entity.upbringing = profile.upbringing;
+    entity.baselineWillpower = spec.baselineWillpower;
+    entity.comfortBias = spec.comfortBias;
+    entity.stressSensitivity = profile.stressSensitivity;
+    entity.selfAwareness = profile.selfAwareness;
+    entity.skills = { ...profile.skills };
+    entity.affinities = { ...profile.affinities };
+    entity.corePassion =
+      profile.corePassion ?? getCorePassion(entity.skills);
+    entity.dominantPassion =
+      profile.dominantPassion ?? getDominantPassion(entity.skills, 20);
+    entity.learnedHeuristics = profile.learnedHeuristics.map((h) => ({ ...h }));
+    entity.coreBeliefs =
+      profile.coreBeliefs.length > 0
+        ? profile.coreBeliefs.map((b) => ({ ...b }))
+        : createInitialCoreBeliefs(profile.upbringing, this.state.time);
+    entity.plasticity = { ...profile.plasticity };
+    entity.drives.willpower = clamp(spec.baselineWillpower, 10, 100);
+
+    const peers = this.buildPeerSnapshots(entity.id);
+    entity.arbitration = arbitrateMinds({
+      entityPos: entity.position,
+      drives: entity.drives,
+      nodes: this.state.nodes,
+      nodeMemory: entity.nodeMemory,
+      skills: entity.skills,
+      affinities: entity.affinities,
+      habituation: entity.habituation,
+      peers,
+      upbringing: entity.upbringing,
+      entityComfortBias: entity.comfortBias,
+      wanderTarget: entity.wanderTarget,
+      worldWidth: this.state.worldWidth,
+      worldHeight: this.state.worldHeight,
+      timeSinceLastReward: entity.timeSinceLastReward,
+      previousActiveMind: entity.arbitration.activeMind,
+      previousRationalAction: entity.arbitration.rational.action,
+      previousTargetNodeId: entity.arbitration.rational.targetNodeId,
+      tuning: this.state.tuning,
+      regret: entity.regret,
+      selfAwareness: entity.selfAwareness,
+      emotionalInertia: entity.emotionalInertia,
+      emotionalMemory: entity.emotionalMemory,
+      delayedEffects: entity.delayedEffects,
+      currentTime: this.state.time,
+      hesitating: entity.hesitation.active,
+      hesitationOnCooldown: entity.hesitation.cooldown > 0,
+      overrideCount: entity.overrideCount,
+      stressSensitivity: entity.stressSensitivity,
+      relationships: entity.relationships,
+      coreBeliefs: entity.coreBeliefs,
+      learnedHeuristics: entity.learnedHeuristics,
+      vicariousObservations: entity.vicariousObservations,
+      socialState: entity.socialState,
+      previousDefense: entity.defenseMechanism,
+    });
+    entity.cognitiveState = entity.arbitration.cognitiveState;
+    entity.defenseMechanism = entity.arbitration.defenseMechanism;
+    entity.activeThought = entity.arbitration.thought;
+    entity.emotion = appraiseEmotion({
+      drives: entity.drives,
+      arbitration: entity.arbitration,
+      somaticSample: entity.arbitration.somaticSample,
+      nodeMemory: entity.nodeMemory,
+      delayedEffects: entity.delayedEffects,
+      scheduledRegretSpikes: entity.scheduledRegretSpikes,
+      socialState: entity.socialState,
+      regret: entity.regret,
+      selfAwareness: entity.selfAwareness,
+      emotionalInertia: entity.emotionalInertia,
+      corePassion: entity.corePassion,
+      skills: entity.skills,
+      upbringing: entity.upbringing,
+      coreBeliefs: entity.coreBeliefs,
+      defenseMechanism: entity.defenseMechanism,
+      relationships: entity.relationships,
+    });
+
+    const maxSkill = Math.max(
+      entity.skills.art,
+      entity.skills.science,
+      entity.skills.rhythm
+    );
+    if (
+      entity.learnedHeuristics.length > 0 ||
+      maxSkill >= 5 ||
+      Math.abs(entity.plasticity.awarenessDrift) >= 0.5 ||
+      Math.abs(entity.plasticity.sensitivityDrift) >= 0.02
+    ) {
+      this.pushLog(
+        entity,
+        "learning",
+        `Restored persisted wisdom: ${entity.learnedHeuristics.length} rules, ${entity.coreBeliefs.length} beliefs, awareness ${Math.round(
+          entity.selfAwareness
+        )}%, peak skill ${Math.round(maxSkill)}%.`
+      );
+    }
+  }
+
+  private schedulePersistenceSave(): void {
+    if (!this.persistenceEnabled) return;
+    this.persistence.schedule(() => this.state.entities);
+  }
+
+  public flushPersistence(): void {
+    if (!this.persistenceEnabled) return;
+    this.persistence.flush(() => this.state.entities);
+  }
+
+  /**
+   * Clears cross-session persisted localStorage memory and resets every entity's
+   * learned heuristics, core beliefs, skills, observations, and neuroplasticity drift.
+   */
+  public wipeMemory(): void {
+    this.persistence.cancel();
+    clearPersistedMindMemory();
+
+    for (const entity of this.state.entities) {
+      const spec = UPBRINGING_PROFILES[entity.upbringing];
+      entity.learnedHeuristics = [];
+      entity.vicariousObservations = [];
+      entity.coreBeliefs = createInitialCoreBeliefs(
+        entity.upbringing,
+        this.state.time
+      );
+      entity.skills = { art: 0, science: 0, rhythm: 0 };
+      entity.affinities = generateHiddenAffinities(
+        entity.upbringing,
+        this.random
+      );
+      entity.corePassion = null;
+      entity.dominantPassion = null;
+      entity.inFlowState = false;
+      entity.flowDomain = null;
+      entity.frustrated = false;
+      entity.regret = 0;
+      entity.selfAwareness = spec.baselineSelfAwareness;
+      entity.stressSensitivity = spec.stressSensitivity;
+      entity.emotionalInertia = 0;
+      entity.plasticity = createInitialPlasticityHistory(
+        spec.baselineSelfAwareness,
+        spec.stressSensitivity
+      );
+      entity.emotionalMemory = [];
+      entity.nodeMemory = {};
+      entity.scheduledRegretSpikes = [];
+      entity.pendingDissonanceRisk = 0;
+      entity.pendingDissonanceTimer = 0;
+      entity.pendingDissonanceLabel = null;
+      entity.activeRationalization = null;
+
+      const tracker = this.getTracker(entity.id);
+      tracker.lastVicariousFlowNotice = {};
+      tracker.lastVicariousCrashNotice = {};
+      tracker.wasInFlow = false;
+
+      const peers = this.buildPeerSnapshots(entity.id);
+      entity.arbitration = arbitrateMinds({
+        entityPos: entity.position,
+        drives: entity.drives,
+        nodes: this.state.nodes,
+        nodeMemory: entity.nodeMemory,
+        skills: entity.skills,
+        affinities: entity.affinities,
+        habituation: entity.habituation,
+        peers,
+        upbringing: entity.upbringing,
+        entityComfortBias: entity.comfortBias,
+        wanderTarget: entity.wanderTarget,
+        worldWidth: this.state.worldWidth,
+        worldHeight: this.state.worldHeight,
+        timeSinceLastReward: entity.timeSinceLastReward,
+        previousActiveMind: "rational",
+        previousRationalAction: "wander",
+        previousTargetNodeId: null,
+        tuning: this.state.tuning,
+        regret: 0,
+        selfAwareness: entity.selfAwareness,
+        emotionalInertia: 0,
+        emotionalMemory: [],
+        delayedEffects: entity.delayedEffects,
+        currentTime: this.state.time,
+        hesitating: false,
+        hesitationOnCooldown: false,
+        overrideCount: entity.overrideCount,
+        stressSensitivity: entity.stressSensitivity,
+        relationships: entity.relationships,
+        coreBeliefs: entity.coreBeliefs,
+        learnedHeuristics: [],
+        vicariousObservations: [],
+        socialState: entity.socialState,
+        previousDefense: createIdleDefenseState(),
+      });
+      entity.cognitiveState = entity.arbitration.cognitiveState;
+      entity.defenseMechanism = entity.arbitration.defenseMechanism;
+      entity.activeThought = entity.arbitration.thought;
+      entity.emotion = appraiseEmotion({
+        drives: entity.drives,
+        arbitration: entity.arbitration,
+        somaticSample: entity.arbitration.somaticSample,
+        nodeMemory: entity.nodeMemory,
+        delayedEffects: entity.delayedEffects,
+        scheduledRegretSpikes: [],
+        socialState: entity.socialState,
+        regret: 0,
+        selfAwareness: entity.selfAwareness,
+        emotionalInertia: 0,
+        corePassion: null,
+        skills: entity.skills,
+        upbringing: entity.upbringing,
+        coreBeliefs: entity.coreBeliefs,
+        defenseMechanism: entity.defenseMechanism,
+        relationships: entity.relationships,
+      });
+
+      this.addPulse(
+        "pattern",
+        entity.position.x,
+        entity.position.y - 24,
+        "Memory Wiped"
+      );
+      this.pushLog(
+        entity,
+        "event",
+        "Memory wiped — learned heuristics, core beliefs, skills, and neuroplasticity drift reset."
+      );
+    }
   }
 
   public setTuning(partial: Partial<TuningParams>): void {
@@ -854,6 +1161,12 @@ export class AutonomousSimulation {
         h.x = clamp(h.x * scaleX, 24, width - 24);
         h.y = clamp(h.y * scaleY, 24, height - 24);
       }
+      for (const obs of entity.vicariousObservations) {
+        if (obs.sourcePosition) {
+          obs.sourcePosition.x = clamp(obs.sourcePosition.x * scaleX, 24, width - 24);
+          obs.sourcePosition.y = clamp(obs.sourcePosition.y * scaleY, 24, height - 24);
+        }
+      }
     }
 
     for (const node of this.state.nodes) {
@@ -944,6 +1257,11 @@ export class AutonomousSimulation {
           },
           defenseMechanism: { ...e.defenseMechanism },
           coreBeliefs: e.coreBeliefs.map((b) => ({ ...b })),
+          learnedHeuristics: e.learnedHeuristics.map((h) => ({ ...h })),
+          vicariousObservations: e.vicariousObservations.map((o) => ({
+            ...o,
+            sourcePosition: o.sourcePosition ? { ...o.sourcePosition } : undefined,
+          })),
           plasticity: { ...e.plasticity },
           relationships: clonedRelationships,
           hesitation: { ...e.hesitation },
@@ -1051,6 +1369,9 @@ export class AutonomousSimulation {
         this.state.pulses.splice(i, 1);
       }
     }
+
+    // 6. Debounced cross-session persistence of learned heuristics, beliefs, skills & plasticity
+    this.schedulePersistenceSave();
   }
 
   private processSocialInteractions(dt: number): void {
@@ -1091,6 +1412,16 @@ export class AutonomousSimulation {
         if (i === j) continue;
         const b = entities[j];
         const d = distance(a.position, b.position);
+
+        // Observational learning: noticing a peer in Flow within perception radius
+        if (
+          b.inFlowState &&
+          b.flowDomain &&
+          d <= OBSERVATION_PERCEPTION_RADIUS
+        ) {
+          this.observePeerFlow(a, b, b.flowDomain, b.position, undefined, d);
+        }
+
         if (d > SOCIAL_PROXIMITY_RADIUS) continue;
 
         nearbyCount += 1;
@@ -1330,6 +1661,8 @@ export class AutonomousSimulation {
       stressSensitivity: entity.stressSensitivity,
       relationships: entity.relationships,
       coreBeliefs: entity.coreBeliefs,
+      learnedHeuristics: entity.learnedHeuristics,
+      vicariousObservations: entity.vicariousObservations,
       socialState: entity.socialState,
       previousDefense: entity.defenseMechanism,
       dt,
@@ -1396,6 +1729,7 @@ export class AutonomousSimulation {
       flowActive: arbitration.flowActive,
       flowDomain: arbitration.flowDomain,
       defenseMechanism: entity.defenseMechanism,
+      appliedHeuristicLesson: arbitration.appliedHeuristicLesson,
     });
     entity.cognitiveState = entity.arbitration.cognitiveState;
     entity.activeThought = entity.arbitration.thought;
@@ -1725,8 +2059,12 @@ export class AutonomousSimulation {
       drives.willpower = clamp(drives.willpower + 2.2 * dt, 0, 100);
     }
 
-    // 5b. Episodic & Spatial Emotional Memory decay & somatic field reaction
+    // 5b. Episodic & Spatial Emotional Memory + Vicarious Observation decay & somatic field reaction
     entity.emotionalMemory = decayEmotionalMemories(entity.emotionalMemory, dt);
+    entity.vicariousObservations = decayVicariousObservations(
+      entity.vicariousObservations,
+      dt
+    );
 
     if (arbitration.somaticUnease > 0.24) {
       drives.stress = clamp(
@@ -1844,6 +2182,40 @@ export class AutonomousSimulation {
           entity,
           "belief",
           `Core belief formed: "${beliefRes.newlyFormedBelief.statement}"`
+        );
+      }
+
+      // Metacognitive learning from delayed regret spike (requires selfAwareness >= threshold)
+      const regretLearn = learnFromRegretSpike({
+        heuristics: entity.learnedHeuristics,
+        selfAwareness: entity.selfAwareness,
+        sourceAction: spike.sourceAction,
+        rationalization: spike.rationalization,
+        crashRisk: spike.crashRisk,
+        baselineEnergy: spike.baselineEnergy,
+        drives,
+        skills: entity.skills,
+        timestamp: this.state.time,
+      });
+      entity.learnedHeuristics = regretLearn.heuristics;
+      for (const h of regretLearn.learned) {
+        const isNew = regretLearn.newlyExtracted.some((n) => n.id === h.id);
+        this.addPulse(
+          "pattern",
+          entity.position.x,
+          entity.position.y - 46,
+          isNew
+            ? `Learned Rule (${Math.round(h.confidence * 100)}%)`
+            : `Rule ×${h.reinforcedCount} (${Math.round(h.confidence * 100)}%)`
+        );
+        this.pushLog(
+          entity,
+          "learning",
+          isNew
+            ? `Extracted rule: "${h.lesson}" (${Math.round(h.confidence * 100)}% conf).`
+            : `Reinforced rule (×${h.reinforcedCount}): "${h.lesson}" (${Math.round(
+                h.confidence * 100
+              )}% conf).`
         );
       }
     }
@@ -2064,6 +2436,38 @@ export class AutonomousSimulation {
           )} stress (${mem.painfulContacts}/2 hits to learn pattern).`
         );
       }
+
+      // Metacognitive learning from masked-trap betrayal (requires selfAwareness >= threshold)
+      const trapLearn = learnFromMaskedTrapBetrayal({
+        heuristics: entity.learnedHeuristics,
+        selfAwareness: entity.selfAwareness,
+        severity: clamp(scaledStressSpike / 32, 0.55, 1),
+        isFlaggedTrap: mem.flaggedAsTrap || mem.painfulContacts >= 2,
+        timestamp: this.state.time,
+      });
+      entity.learnedHeuristics = trapLearn.heuristics;
+      if (trapLearn.learned && trapLearn.heuristic) {
+        const h = trapLearn.heuristic;
+        this.addPulse(
+          "pattern",
+          entity.position.x,
+          entity.position.y - 52,
+          trapLearn.isNew
+            ? `Learned: Spot Traps`
+            : `Trap Rule ×${h.reinforcedCount}`
+        );
+        this.pushLog(
+          entity,
+          "learning",
+          trapLearn.isNew
+            ? `Extracted rule from betrayal: "${h.lesson}" (${Math.round(
+                h.confidence * 100
+              )}% conf).`
+            : `Reinforced trap rule (×${h.reinforcedCount}): "${h.lesson}" (${Math.round(
+                h.confidence * 100
+              )}% conf).`
+        );
+      }
     }
   }
 
@@ -2193,6 +2597,24 @@ export class AutonomousSimulation {
             y: entity.position.y - h.y,
           });
           const push = (1 - d / (h.radius * 0.92)) * h.intensity * 36;
+          desiredVel.x += away.x * push;
+          desiredVel.y += away.y * push;
+        }
+      }
+
+      // Vicarious caution deflection around locations where nearby peers crashed
+      for (const obs of entity.vicariousObservations) {
+        if (obs.kind !== "peer_crash" || !obs.sourcePosition || obs.strength < 0.2) {
+          continue;
+        }
+        const d = distance(entity.position, obs.sourcePosition);
+        if (d < VICARIOUS_CAUTION_RADIUS && d > 2) {
+          const away = normalize({
+            x: entity.position.x - obs.sourcePosition.x,
+            y: entity.position.y - obs.sourcePosition.y,
+          });
+          const push =
+            (1 - d / VICARIOUS_CAUTION_RADIUS) * obs.strength * 32;
           desiredVel.x += away.x * push;
           desiredVel.y += away.y * push;
         }
@@ -2619,6 +3041,39 @@ export class AutonomousSimulation {
             `Core belief formed: "${flowBeliefRes.newlyFormedBelief.statement}"`
           );
         }
+
+        // Metacognitive realization: Creative Flow stabilizes withdrawal / tolerance tension
+        const flowLearn = learnFromFlowStabilization({
+          heuristics: entity.learnedHeuristics,
+          selfAwareness: entity.selfAwareness,
+          drives,
+          regret: entity.regret,
+          timestamp: this.state.time,
+        });
+        entity.learnedHeuristics = flowLearn.heuristics;
+        if (flowLearn.learned && flowLearn.heuristic) {
+          const h = flowLearn.heuristic;
+          this.pushLog(
+            entity,
+            "learning",
+            flowLearn.isNew
+              ? `Extracted rule: "${h.lesson}" (${Math.round(
+                  h.confidence * 100
+                )}% conf).`
+              : `Reinforced rule (×${h.reinforcedCount}): "${h.lesson}" (${Math.round(
+                  h.confidence * 100
+                )}% conf).`
+          );
+        }
+
+        // Social / observational learning: notify peers within perception radius of entering Flow
+        for (const peer of this.state.entities) {
+          if (peer.id === entity.id) continue;
+          const d = distance(peer.position, entity.position);
+          if (d <= OBSERVATION_PERCEPTION_RADIUS) {
+            this.observePeerFlow(peer, entity, domain, node.position, node.label, d);
+          }
+        }
       } else if (this.state.time - tracker.lastFlowPulseTime > 3.6) {
         tracker.lastFlowPulseTime = this.state.time;
         this.addPulse(
@@ -2948,6 +3403,169 @@ export class AutonomousSimulation {
         "belief",
         `Core belief formed: "${crashBeliefRes.newlyFormedBelief.statement}"`
       );
+    }
+
+    // Social / observational learning: nearby peers witness the crash and heighten caution near source
+    this.notifyPeerCrashObserved(
+      entity,
+      markerPos,
+      causeLabel,
+      triggerType,
+      severity
+    );
+  }
+
+  private observePeerFlow(
+    observer: Entity,
+    actor: Entity,
+    domain: PassionDomain,
+    sourcePosition: Vec2,
+    sourceLabel: string | undefined,
+    dist: number
+  ): void {
+    const tracker = this.getTracker(observer.id);
+    const key = `${actor.id}:${domain}`;
+    const lastNoticed = tracker.lastVicariousFlowNotice[key] ?? -999;
+    if (this.state.time - lastNoticed < 14) return;
+
+    tracker.lastVicariousFlowNotice[key] = this.state.time;
+    const proximity = clamp(1 - dist / OBSERVATION_PERCEPTION_RADIUS, 0.15, 1);
+
+    const res = recordVicariousFlowObservation({
+      observations: observer.vicariousObservations,
+      heuristics: observer.learnedHeuristics,
+      selfAwareness: observer.selfAwareness,
+      drives: observer.drives,
+      peerId: actor.id,
+      peerName: actor.name,
+      domain,
+      sourcePosition,
+      sourceLabel,
+      proximity,
+      timestamp: this.state.time,
+      id: this.nextId("obs"),
+    });
+
+    observer.vicariousObservations = res.observations;
+    observer.learnedHeuristics = res.heuristics;
+    observer.drives.curiosity = clamp(
+      observer.drives.curiosity + res.curiosityDelta,
+      0,
+      100
+    );
+    observer.affinities[domain] = clamp(
+      observer.affinities[domain] + res.affinityDelta,
+      0.7,
+      1.5
+    );
+
+    const spec = DOMAIN_SPECS[domain];
+    this.addPulse(
+      "social",
+      observer.position.x,
+      observer.position.y - 26,
+      `Observed ${actor.name} ${spec.shortLabel} Flow`
+    );
+    this.pushLog(
+      observer,
+      "learning",
+      `Observed ${actor.name} enter ${spec.label} Flow — curiosity nudged (+${Math.round(
+        res.curiosityDelta
+      )}) toward ${spec.label}.`
+    );
+
+    if (res.learnedHeuristic) {
+      const h = res.learnedHeuristic;
+      this.pushLog(
+        observer,
+        "learning",
+        res.isNewHeuristic
+          ? `Vicarious insight: "${h.lesson}" (${Math.round(h.confidence * 100)}% conf).`
+          : `Vicarious reinforcement (×${h.reinforcedCount}): "${h.lesson}" (${Math.round(
+              h.confidence * 100
+            )}% conf).`
+      );
+    }
+  }
+
+  private notifyPeerCrashObserved(
+    actor: Entity,
+    markerPos: Vec2,
+    causeLabel: string,
+    triggerType: MemoryTriggerType,
+    severity: number
+  ): void {
+    for (const observer of this.state.entities) {
+      if (observer.id === actor.id) continue;
+      const dPeer = distance(observer.position, actor.position);
+      const dSource = distance(observer.position, markerPos);
+      const minDist = Math.min(dPeer, dSource);
+      if (minDist > OBSERVATION_PERCEPTION_RADIUS) continue;
+
+      const tracker = this.getTracker(observer.id);
+      const lastNoticed = tracker.lastVicariousCrashNotice[actor.id] ?? -999;
+      if (this.state.time - lastNoticed < 5.0) continue;
+      tracker.lastVicariousCrashNotice[actor.id] = this.state.time;
+
+      const proximity = clamp(
+        1 - minDist / OBSERVATION_PERCEPTION_RADIUS,
+        0.15,
+        1
+      );
+      const res = recordVicariousCrashObservation({
+        observations: observer.vicariousObservations,
+        heuristics: observer.learnedHeuristics,
+        selfAwareness: observer.selfAwareness,
+        peerId: actor.id,
+        peerName: actor.name,
+        sourcePosition: markerPos,
+        sourceLabel: causeLabel,
+        triggerType,
+        severity,
+        proximity,
+        timestamp: this.state.time,
+        id: this.nextId("obs"),
+      });
+
+      observer.vicariousObservations = res.observations;
+      observer.learnedHeuristics = res.heuristics;
+
+      // Imprint a vicarious negative somatic trace at the crash source so observer stays cautious there
+      this.recordEpisodicMemory(
+        observer,
+        markerPos,
+        triggerType,
+        -0.68,
+        res.somaticIntensity,
+        `Observed: ${causeLabel}`
+      );
+
+      this.addPulse(
+        "somatic",
+        observer.position.x,
+        observer.position.y - 26,
+        `Saw ${actor.name} Crash · Caution`
+      );
+      this.pushLog(
+        observer,
+        "learning",
+        `Observed ${actor.name} crash (${causeLabel}) — vicarious caution raised near source.`
+      );
+
+      for (const h of res.learnedHeuristics) {
+        const isNew = res.newlyExtracted.some((n) => n.id === h.id);
+        this.pushLog(
+          observer,
+          "learning",
+          isNew
+            ? `Vicarious rule extracted: "${h.lesson}" (${Math.round(
+                h.confidence * 100
+              )}% conf).`
+            : `Vicarious rule reinforced (×${h.reinforcedCount}): "${h.lesson}" (${Math.round(
+                h.confidence * 100
+              )}% conf).`
+        );
+      }
     }
   }
 

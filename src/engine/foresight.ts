@@ -1,4 +1,5 @@
 import { computeBeliefModifiers } from "./beliefs";
+import { computeHeuristicModifiers, sampleVicariousCaution } from "./learning";
 import { sampleSomaticField } from "./memory";
 import type {
   ActionForesight,
@@ -7,11 +8,13 @@ import type {
   Drives,
   EmotionalMemory,
   ForesightStepSnapshot,
+  LearnedHeuristic,
   MindAction,
   NodeMemoryEntry,
   PassionDomain,
   SkillSet,
   Vec2,
+  VicariousObservation,
   WorldNode,
 } from "./types";
 
@@ -59,6 +62,10 @@ export interface ForesightSimulationInput {
   delayedEffects?: DelayedTriggerEffect[];
   currentTime?: number;
   coreBeliefs?: CoreSelfBelief[];
+  /** Learned metacognitive heuristics shaping risk perception & resilience */
+  learnedHeuristics?: LearnedHeuristic[];
+  /** Active vicarious social observations (peer Flow / peer crashes) */
+  vicariousObservations?: VicariousObservation[];
   /** Learned trust [-1..1] toward the target peer when simulating social_seek */
   targetPeerTrust?: number;
 }
@@ -88,10 +95,22 @@ export function simulateActionForesight(
     delayedEffects = [],
     currentTime,
     coreBeliefs = [],
+    learnedHeuristics = [],
+    vicariousObservations = [],
     targetPeerTrust = 0,
   } = input;
 
   const beliefMods = computeBeliefModifiers(coreBeliefs, drives);
+  const heuristicMods = computeHeuristicModifiers(
+    learnedHeuristics,
+    drives,
+    vicariousObservations
+  );
+  const vicarious = sampleVicariousCaution(
+    targetPosition ?? entityPos,
+    vicariousObservations,
+    heuristicMods.observedHazardCaution
+  );
 
   const dt1 = FORESIGHT_STEP_DT;
   const dt2 = FORESIGHT_STEP_DT;
@@ -253,20 +272,37 @@ export function simulateActionForesight(
         dopamine,
       };
 
-      // Structural crash hazard rises steeply with tolerance desensitization and diminishing returns
+      // Structural crash hazard rises steeply with tolerance desensitization, diminishing returns,
+      // and learned heuristics (low-energy cue resistance / withdrawal wisdom / observed peer crashes)
+      const lowEnergyHeuristicRisk = heuristicMods.activeLowEnergyResist * 0.24;
+      const withdrawalHeuristicRisk =
+        tolerance >= 20 ? heuristicMods.resistWithdrawal * 0.2 : 0;
+      const vicariousRewardCaution = vicarious.caution * 0.18;
+
       structuralHazard =
         0.16 +
         (tolerance / 100) * 0.44 +
         (1 - startEfficiency) * 0.28 +
         (drives.stress > 45 ? ((drives.stress - 45) / 55) * 0.14 : 0) +
         beliefMods.crashRiskBias +
-        beliefMods.rewardRiskBias;
+        beliefMods.rewardRiskBias +
+        lowEnergyHeuristicRisk +
+        withdrawalHeuristicRisk +
+        vicariousRewardCaution;
 
       summary =
-        tolerance >= 32 || energy < 38
-          ? "3s outlook: tolerance rebound & energy/DA crash"
-          : "3s outlook: brief DA spike, rising tolerance cost";
-      return buildForesightResult(step1, step2, structuralHazard, somatic.unease, summary);
+        lowEnergyHeuristicRisk >= 0.08
+          ? "3s outlook: learned rule flags low-energy dopamine crash"
+          : tolerance >= 32 || energy < 38
+            ? "3s outlook: tolerance rebound & energy/DA crash"
+            : "3s outlook: brief DA spike, rising tolerance cost";
+      return buildForesightResult(
+        step1,
+        step2,
+        structuralHazard,
+        clamp(somatic.unease + vicarious.caution * 0.35, 0, 1),
+        summary
+      );
     }
 
     case "seek_chaotic":
@@ -296,15 +332,27 @@ export function simulateActionForesight(
       };
 
       // Step 2 (1.5 -> 3.0s): masked-trigger delayed fallout hits (~1.9s)
-      const expectedFalloutScale = knownTrap
+      // Learned masked-trap recognition & vicarious peer crash observations let Rational spot traps BEFORE contact
+      const baseFalloutScale = knownTrap
         ? 1.0
         : priorHits >= 1
           ? 0.72
           : somatic.unease > 0.22
             ? 0.52
             : 0.26;
+      const expectedFalloutScale = clamp(
+        Math.max(
+          baseFalloutScale,
+          0.26 + heuristicMods.trapRecognition * 0.64,
+          0.26 + vicarious.caution * 0.58
+        ),
+        0.26,
+        1.0
+      );
       const step2StressJump =
-        22 * expectedFalloutScale * stressSensitivity + somatic.unease * 9;
+        22 * expectedFalloutScale * stressSensitivity +
+        somatic.unease * 9 +
+        vicarious.caution * 8;
       const step2EnergyDrop = 13 * expectedFalloutScale + 2.8;
 
       energy = clamp(energy - step2EnergyDrop - imminentFalloutStep2Energy, 0, 100);
@@ -327,16 +375,28 @@ export function simulateActionForesight(
               ? 0.26
               : 0.14) +
         beliefMods.crashRiskBias +
-        beliefMods.chaoticRiskBias;
+        beliefMods.chaoticRiskBias +
+        heuristicMods.trapRecognition * 0.28 +
+        vicarious.caution * 0.24;
 
       summary = knownTrap
         ? "3s outlook: known masked trap — delayed stress & energy crash"
-        : priorHits >= 1
-          ? "3s outlook: prior painful hit — delayed fallout likely"
-          : somatic.unease > 0.22
-            ? "3s outlook: negative somatic marker warns of unease"
-            : "3s outlook: unverified allure with potential fallout";
-      return buildForesightResult(step1, step2, structuralHazard, somatic.unease, summary);
+        : heuristicMods.trapRecognition >= 0.32
+          ? "3s outlook: learned heuristic spots masked-trap danger before contact"
+          : vicarious.caution >= 0.24
+            ? "3s outlook: peer crashed here — vicarious caution active"
+            : priorHits >= 1
+              ? "3s outlook: prior painful hit — delayed fallout likely"
+              : somatic.unease > 0.22
+                ? "3s outlook: negative somatic marker warns of unease"
+                : "3s outlook: unverified allure with potential fallout";
+      return buildForesightResult(
+        step1,
+        step2,
+        structuralHazard,
+        clamp(somatic.unease + vicarious.caution * 0.55, 0, 1),
+        summary
+      );
     }
 
     case "seek_domain":
@@ -394,15 +454,21 @@ export function simulateActionForesight(
           dopamine,
         };
 
+        const flowWithdrawalInsight =
+          drives.tolerance >= 16 ? heuristicMods.flowStabilizesWithdrawal : 0;
         structuralHazard =
           -somatic.warmth * 0.08 -
-          domainBeliefCalm * 0.06 +
+          domainBeliefCalm * 0.06 -
+          flowWithdrawalInsight * 0.08 +
           somatic.unease * 0.1 +
+          vicarious.caution * 0.08 +
           beliefMods.crashRiskBias * 0.5;
         summary =
-          somatic.warmth > 0.22
-            ? "3s outlook: warm Flow anchor — clean DA, falling stress"
-            : "3s outlook: clean Flow — steady focus, zero tolerance";
+          flowWithdrawalInsight >= 0.3
+            ? "3s outlook: learned insight — creative Flow stabilizes withdrawal"
+            : somatic.warmth > 0.22
+              ? "3s outlook: warm Flow anchor — clean DA, falling stress"
+              : "3s outlook: clean Flow — steady focus, zero tolerance";
         return buildForesightResult(step1, step2, structuralHazard, somatic.unease, summary);
       }
 
@@ -621,8 +687,15 @@ export function simulateActionForesight(
         dopamine,
       };
 
-      structuralHazard = 0.34 + beliefMods.crashRiskBias;
-      summary = "3s outlook: stress contagion risk near agitated peer";
+      structuralHazard =
+        0.34 +
+        beliefMods.crashRiskBias +
+        heuristicMods.peerStressBoundary * 0.2 +
+        vicarious.caution * 0.14;
+      summary =
+        heuristicMods.peerStressBoundary >= 0.3
+          ? "3s outlook: learned boundary flags peer stress contagion"
+          : "3s outlook: stress contagion risk near agitated peer";
       return buildForesightResult(step1, step2, structuralHazard, somatic.unease, summary);
     }
 
