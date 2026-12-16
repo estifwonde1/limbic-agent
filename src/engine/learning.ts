@@ -1,5 +1,12 @@
+import {
+  CORE_BELIEF_TEMPLATES,
+  getFlowDomainBeliefTemplate,
+  reinforceCoreBelief,
+} from "./beliefs";
 import type {
+  CoreSelfBelief,
   Drives,
+  EmotionalMemory,
   HeuristicPattern,
   LearnedHeuristic,
   MemoryTriggerType,
@@ -203,6 +210,8 @@ export function learnFromRegretSpike(params: {
   drives: Drives;
   skills: SkillSet;
   timestamp: number;
+  /** Optional predictive-coding surprise accelerator [0..1] */
+  surpriseBoost?: number;
 }): LearningBatchResult {
   const {
     selfAwareness,
@@ -213,6 +222,7 @@ export function learnFromRegretSpike(params: {
     drives,
     skills,
     timestamp,
+    surpriseBoost = 0,
   } = params;
 
   if (selfAwareness < METACOGNITIVE_AWARENESS_THRESHOLD) {
@@ -226,12 +236,13 @@ export function learnFromRegretSpike(params: {
   let current = params.heuristics;
   const learned: LearnedHeuristic[] = [];
   const newlyExtracted: LearnedHeuristic[] = [];
+  const surpriseScale = 1 + clamp(surpriseBoost, 0, 1) * 0.65;
 
   const apply = (pattern: HeuristicPattern, severity: number, gainScale = 1.0) => {
     const res = upsertLearnedHeuristic(current, pattern, {
       selfAwareness,
       severity,
-      gainScale,
+      gainScale: gainScale * surpriseScale,
       timestamp,
     });
     current = res.heuristics;
@@ -289,13 +300,252 @@ export function learnFromMaskedTrapBetrayal(params: {
   severity: number;
   isFlaggedTrap: boolean;
   timestamp: number;
+  /** Optional predictive-coding surprise accelerator [0..1] */
+  surpriseBoost?: number;
 }): UpsertHeuristicResult {
+  const surpriseScale = 1 + clamp(params.surpriseBoost ?? 0, 0, 1) * 0.65;
   return upsertLearnedHeuristic(params.heuristics, "masked_trap_recognition", {
     selfAwareness: params.selfAwareness,
     severity: clamp(params.severity + (params.isFlaggedTrap ? 0.2 : 0), 0.4, 1),
-    gainScale: params.isFlaggedTrap ? 1.15 : 0.95,
+    gainScale: (params.isFlaggedTrap ? 1.15 : 0.95) * surpriseScale,
     timestamp: params.timestamp,
   });
+}
+
+/**
+ * Predictive Coding Surprise-Accelerated Learning:
+ * High prediction error sharply accelerates extraction or reinforcement of the matching
+ * heuristic so surprising outcomes immediately update the entity's internal rules.
+ */
+export function learnFromPredictionError(params: {
+  heuristics: LearnedHeuristic[];
+  selfAwareness: number;
+  action: MindAction;
+  predictionError: number;
+  surpriseValence: number;
+  drives: Drives;
+  skills: SkillSet;
+  timestamp: number;
+}): UpsertHeuristicResult {
+  const {
+    heuristics,
+    selfAwareness,
+    action,
+    predictionError,
+    surpriseValence,
+    drives,
+    timestamp,
+  } = params;
+
+  if (predictionError < 30) {
+    return { heuristics, heuristic: null, isNew: false, learned: false };
+  }
+
+  const errorNorm = clamp(predictionError / 100, 0.3, 1);
+  // High prediction error accelerates learning rate up to ~1.8x
+  const gainScale = clamp(1.0 + errorNorm * 0.8, 1.0, 1.8);
+  const severity = clamp(0.5 + errorNorm * 0.5, 0.5, 1);
+
+  let pattern: HeuristicPattern | null = null;
+  if (action === "seek_chaotic" || action === "engage_chaotic") {
+    pattern = "masked_trap_recognition";
+  } else if (action === "seek_reward" || action === "consume_reward") {
+    pattern =
+      drives.energy < 40
+        ? "resist_dopamine_low_energy"
+        : "resist_dopamine_withdrawal";
+  } else if (action === "seek_domain" || action === "practice_domain") {
+    pattern =
+      surpriseValence > 0.2
+        ? "flow_stabilizes_withdrawal"
+        : "resist_frustration_relapse";
+  } else if (action === "social_seek" && surpriseValence <= 0.2) {
+    pattern = "peer_stress_boundary";
+  }
+
+  if (!pattern) {
+    return { heuristics, heuristic: null, isNew: false, learned: false };
+  }
+
+  // Extreme surprise (> 55) can spark insight even slightly below waking awareness floor
+  const bypassThreshold =
+    predictionError >= 55 && selfAwareness >= METACOGNITIVE_AWARENESS_THRESHOLD - 6;
+
+  return upsertLearnedHeuristic(heuristics, pattern, {
+    selfAwareness,
+    severity,
+    gainScale,
+    timestamp,
+    bypassThreshold,
+  });
+}
+
+function inferDomainFromMemory(
+  memory: EmotionalMemory,
+  skills: SkillSet
+): PassionDomain {
+  const lower = (memory.label ?? "").toLowerCase();
+  if (lower.includes("art")) return "art";
+  if (lower.includes("science")) return "science";
+  if (lower.includes("rhythm")) return "rhythm";
+  const ordered: PassionDomain[] = ["art", "science", "rhythm"];
+  ordered.sort((a, b) => skills[b] - skills[a]);
+  return ordered[0];
+}
+
+export interface DreamConsolidationResult {
+  heuristics: LearnedHeuristic[];
+  coreBeliefs: CoreSelfBelief[];
+  learnedHeuristic: LearnedHeuristic | null;
+  isNewHeuristic: boolean;
+  newlyFormedBelief: CoreSelfBelief | null;
+  reinforcedBeliefStatement: string | null;
+}
+
+/**
+ * Rest Consolidation / Dreaming:
+ * Crystallizes a high-intensity episodic memory into a durable `LearnedHeuristic`
+ * and reinforces/forms a matching `CoreSelfBelief` during quiet rest at a Recharge Node.
+ */
+export function consolidateMemoryIntoWisdom(params: {
+  memory: EmotionalMemory;
+  heuristics: LearnedHeuristic[];
+  coreBeliefs: CoreSelfBelief[];
+  selfAwareness: number;
+  drives: Drives;
+  skills: SkillSet;
+  timestamp: number;
+}): DreamConsolidationResult {
+  const { memory, selfAwareness, drives, skills, timestamp } = params;
+  let heuristics = params.heuristics;
+  let coreBeliefs = params.coreBeliefs;
+  let learnedHeuristic: LearnedHeuristic | null = null;
+  let isNewHeuristic = false;
+  let newlyFormedBelief: CoreSelfBelief | null = null;
+  let reinforcedBeliefStatement: string | null = null;
+
+  const severity = clamp(memory.intensity, 0.55, 1);
+  // Offline rest consolidation gently lowers the metacognitive floor so vivid experiences integrate
+  const canExtractDreamRule =
+    selfAwareness >= METACOGNITIVE_AWARENESS_THRESHOLD - 8;
+
+  let pattern: HeuristicPattern = "resist_dopamine_withdrawal";
+  switch (memory.triggerType) {
+    case "masked_trap": {
+      pattern = "masked_trap_recognition";
+      const bRes = reinforceCoreBelief(
+        coreBeliefs,
+        CORE_BELIEF_TEMPLATES.trap_skepticism,
+        0.16,
+        timestamp
+      );
+      coreBeliefs = bRes.beliefs;
+      newlyFormedBelief = bRes.newlyFormed;
+      reinforcedBeliefStatement = CORE_BELIEF_TEMPLATES.trap_skepticism.statement;
+      break;
+    }
+    case "energy_crash": {
+      pattern = "resist_dopamine_low_energy";
+      const bRes = reinforceCoreBelief(
+        coreBeliefs,
+        CORE_BELIEF_TEMPLATES.exhaustion_loss,
+        0.16,
+        timestamp
+      );
+      coreBeliefs = bRes.beliefs;
+      newlyFormedBelief = bRes.newlyFormed;
+      reinforcedBeliefStatement = CORE_BELIEF_TEMPLATES.exhaustion_loss.statement;
+      break;
+    }
+    case "withdrawal_crash": {
+      pattern = "resist_dopamine_withdrawal";
+      const bRes = reinforceCoreBelief(
+        coreBeliefs,
+        CORE_BELIEF_TEMPLATES.shortcut_hollow,
+        0.16,
+        timestamp
+      );
+      coreBeliefs = bRes.beliefs;
+      newlyFormedBelief = bRes.newlyFormed;
+      reinforcedBeliefStatement = CORE_BELIEF_TEMPLATES.shortcut_hollow.statement;
+      break;
+    }
+    case "regret": {
+      pattern =
+        drives.energy < 45
+          ? "resist_dopamine_low_energy"
+          : "resist_dopamine_withdrawal";
+      const bRes = reinforceCoreBelief(
+        coreBeliefs,
+        CORE_BELIEF_TEMPLATES.shortcut_hollow,
+        0.15,
+        timestamp
+      );
+      coreBeliefs = bRes.beliefs;
+      newlyFormedBelief = bRes.newlyFormed;
+      reinforcedBeliefStatement = CORE_BELIEF_TEMPLATES.shortcut_hollow.statement;
+      break;
+    }
+    case "flow":
+    case "core_passion": {
+      pattern = "flow_stabilizes_withdrawal";
+      const domain = inferDomainFromMemory(memory, skills);
+      const flowTpl = getFlowDomainBeliefTemplate(domain);
+      const bRes = reinforceCoreBelief(coreBeliefs, flowTpl, 0.16, timestamp);
+      coreBeliefs = bRes.beliefs;
+      newlyFormedBelief = bRes.newlyFormed;
+      reinforcedBeliefStatement = flowTpl.statement;
+      const calmRes = reinforceCoreBelief(
+        coreBeliefs,
+        CORE_BELIEF_TEMPLATES.resilient_calm,
+        0.09,
+        timestamp
+      );
+      coreBeliefs = calmRes.beliefs;
+      if (calmRes.newlyFormed && !newlyFormedBelief) {
+        newlyFormedBelief = calmRes.newlyFormed;
+      }
+      break;
+    }
+    case "crash":
+    default: {
+      pattern = "caution_observed_hazard";
+      const bRes = reinforceCoreBelief(
+        coreBeliefs,
+        CORE_BELIEF_TEMPLATES.calm_fragility,
+        0.14,
+        timestamp
+      );
+      coreBeliefs = bRes.beliefs;
+      newlyFormedBelief = bRes.newlyFormed;
+      reinforcedBeliefStatement = CORE_BELIEF_TEMPLATES.calm_fragility.statement;
+      break;
+    }
+  }
+
+  if (canExtractDreamRule) {
+    const hRes = upsertLearnedHeuristic(heuristics, pattern, {
+      selfAwareness,
+      severity,
+      gainScale: 1.05,
+      timestamp,
+      bypassThreshold: true,
+    });
+    heuristics = hRes.heuristics;
+    if (hRes.learned && hRes.heuristic) {
+      learnedHeuristic = hRes.heuristic;
+      isNewHeuristic = hRes.isNew;
+    }
+  }
+
+  return {
+    heuristics,
+    coreBeliefs,
+    learnedHeuristic,
+    isNewHeuristic,
+    newlyFormedBelief,
+    reinforcedBeliefStatement,
+  };
 }
 
 /**

@@ -1,15 +1,20 @@
 import { computeBeliefModifiers } from "./beliefs";
 import { computeHeuristicModifiers, sampleVicariousCaution } from "./learning";
-import { sampleSomaticField } from "./memory";
+import {
+  FAMILIARITY_RECOGNITION_THRESHOLD,
+  sampleSomaticField,
+} from "./memory";
 import type {
   ActionForesight,
   CoreSelfBelief,
   DelayedTriggerEffect,
   Drives,
   EmotionalMemory,
+  ExpectedOutcome,
   ForesightStepSnapshot,
   LearnedHeuristic,
   MindAction,
+  MindDecision,
   NodeMemoryEntry,
   PassionDomain,
   SkillSet,
@@ -24,6 +29,8 @@ export const FORESIGHT_HORIZON_SECONDS = 3.0;
 export const FORESIGHT_STEP_DT = 1.5;
 /** Normalized crashRisk [0..1] above which an Impulse override triggers self-deception & delayed regret */
 export const HIGH_CRASH_RISK_THRESHOLD = 0.6;
+/** Prediction error [0..100] threshold above which high surprise interrupts autopilot & spikes appraisal */
+export const HIGH_SURPRISE_THRESHOLD = 30;
 
 const FLOW_SKILL_THRESHOLD = 35;
 const FRUSTRATION_SKILL_THRESHOLD = 20;
@@ -68,6 +75,10 @@ export interface ForesightSimulationInput {
   vicariousObservations?: VicariousObservation[];
   /** Learned trust [-1..1] toward the target peer when simulating social_seek */
   targetPeerTrust?: number;
+  /** Mood-congruent perception risk bias applied to creative domains [-0.08..+0.16] */
+  moodDomainRiskBias?: number;
+  /** Earned familiarity [0..1] with targetNode; below recognition threshold functional foresight stays locked */
+  targetFamiliarity?: number;
 }
 
 /**
@@ -98,6 +109,8 @@ export function simulateActionForesight(
     learnedHeuristics = [],
     vicariousObservations = [],
     targetPeerTrust = 0,
+    moodDomainRiskBias = 0,
+    targetFamiliarity = 1,
   } = input;
 
   const beliefMods = computeBeliefModifiers(coreBeliefs, drives);
@@ -157,6 +170,86 @@ export function simulateActionForesight(
 
   let structuralHazard = 0;
   let summary = "Low-risk ambient exploration";
+
+  // Developmental stillness & unfamiliar-stimulus foresight gating:
+  // True functional foresight only unlocks for nodes the entity has actually experienced.
+  if (action === "sense_self" || action === "scan_surroundings") {
+    const step1: ForesightStepSnapshot = {
+      timeSeconds: dt1,
+      energy: clamp(energy - imminentFalloutStep1Energy, 0, 100),
+      stress: clamp(stress + imminentFalloutStep1Stress, 0, 100),
+      tolerance,
+      dopamine,
+    };
+    const step2: ForesightStepSnapshot = {
+      timeSeconds: FORESIGHT_HORIZON_SECONDS,
+      energy: clamp(step1.energy - imminentFalloutStep2Energy, 0, 100),
+      stress: clamp(step1.stress + imminentFalloutStep2Stress, 0, 100),
+      tolerance,
+      dopamine,
+    };
+    summary =
+      action === "sense_self"
+        ? "Stillness interoception — sensing baseline internal pulse"
+        : "Stationary scan — observing unfamiliar signals from afar";
+    return buildForesightResult(step1, step2, 0.04, somatic.unease * 0.25, summary);
+  }
+
+  const targetUnfamiliar =
+    action === "investigate_unknown" ||
+    (targetNode !== null &&
+      targetFamiliarity < FAMILIARITY_RECOGNITION_THRESHOLD &&
+      action !== "avoid_trap" &&
+      action !== "social_drift" &&
+      action !== "wander");
+
+  if (targetUnfamiliar) {
+    // Epistemic uncertainty: functional outcome is unknown until observed/experienced
+    const uncertainty = clamp(
+      1 - targetFamiliarity / FAMILIARITY_RECOGNITION_THRESHOLD,
+      0.2,
+      1
+    );
+    energy = clamp(
+      energy - travelEnergyStep1 * 0.8 - 1.5 - imminentFalloutStep1Energy,
+      0,
+      100
+    );
+    stress = clamp(
+      stress + 1.8 * uncertainty + somatic.unease * 4.5 + imminentFalloutStep1Stress,
+      0,
+      100
+    );
+    const step1: ForesightStepSnapshot = {
+      timeSeconds: dt1,
+      energy,
+      stress,
+      tolerance,
+      dopamine,
+    };
+
+    energy = clamp(
+      energy - travelEnergyStep2 * 0.75 - 1.5 - imminentFalloutStep2Energy,
+      0,
+      100
+    );
+    stress = clamp(
+      stress + 1.5 * uncertainty + somatic.unease * 4.0 + imminentFalloutStep2Stress,
+      0,
+      100
+    );
+    const step2: ForesightStepSnapshot = {
+      timeSeconds: FORESIGHT_HORIZON_SECONDS,
+      energy,
+      stress,
+      tolerance,
+      dopamine,
+    };
+
+    structuralHazard = 0.14 + uncertainty * 0.12;
+    summary = "3s outlook: unknown stimulus — functional outcome uncertain until explored";
+    return buildForesightResult(step1, step2, structuralHazard, somatic.unease, summary);
+  }
 
   // Helper to apply Step 1 and Step 2 dynamics per action family
   switch (action) {
@@ -462,7 +555,8 @@ export function simulateActionForesight(
           flowWithdrawalInsight * 0.08 +
           somatic.unease * 0.1 +
           vicarious.caution * 0.08 +
-          beliefMods.crashRiskBias * 0.5;
+          beliefMods.crashRiskBias * 0.5 +
+          moodDomainRiskBias * 0.6;
         summary =
           flowWithdrawalInsight >= 0.3
             ? "3s outlook: learned insight — creative Flow stabilizes withdrawal"
@@ -514,7 +608,7 @@ export function simulateActionForesight(
           dopamine,
         };
 
-        structuralHazard = 0.08;
+        structuralHazard = 0.08 + moodDomainRiskBias;
         summary = "3s outlook: early learning friction before skill clicks";
         return buildForesightResult(step1, step2, structuralHazard, somatic.unease, summary);
       }
@@ -560,7 +654,7 @@ export function simulateActionForesight(
         dopamine,
       };
 
-      structuralHazard = 0.03 - somatic.warmth * 0.04;
+      structuralHazard = 0.03 - somatic.warmth * 0.04 + moodDomainRiskBias * 0.85;
       summary = "3s outlook: steady skill climb toward Flow State";
       return buildForesightResult(step1, step2, structuralHazard, somatic.unease, summary);
     }
@@ -794,6 +888,124 @@ function buildForesightResult(
     predictedDopamine: step2.dopamine,
     crashRisk,
     predictedCrashRisk: Math.round(crashRisk * 100),
+    summary,
+  };
+}
+
+/**
+ * Predictive Coding:
+ * Records the entity's expected outcome (expectedDopamine, expectedStress) when committing
+ * to a target. Impulse overrides and optimistic denial subtly inflate expected reward/relief,
+ * producing authentic prediction errors when reality under-delivers or backfires.
+ */
+export function buildExpectedOutcome(params: {
+  decision: MindDecision;
+  drives: Drives;
+  targetLabel: string;
+  isOverride: boolean;
+  dissonanceActive: boolean;
+  timestamp: number;
+}): ExpectedOutcome {
+  const { decision, drives, targetLabel, isOverride, dissonanceActive, timestamp } =
+    params;
+
+  let expectedDopamine = decision.foresight.step1.dopamine;
+  let expectedStress = decision.foresight.step1.stress;
+
+  // Impulsive/self-deceptive commitments carry optimistic expectation bias (expecting a cleaner hit)
+  if (
+    decision.action === "seek_reward" ||
+    decision.action === "consume_reward"
+  ) {
+    const optimism = dissonanceActive ? 14 : isOverride ? 9 : 3;
+    expectedDopamine = clamp(expectedDopamine + optimism, 0, 100);
+    expectedStress = clamp(expectedStress - (dissonanceActive ? 10 : isOverride ? 6 : 0), 0, 100);
+  } else if (
+    decision.action === "seek_chaotic" ||
+    decision.action === "engage_chaotic"
+  ) {
+    // Chaotic allure deceives expectation toward soothing comfort before delayed fallout lands
+    expectedDopamine = clamp(Math.max(expectedDopamine, drives.dopamine + 7), 0, 100);
+    expectedStress = clamp(Math.min(expectedStress, drives.stress - 8), 0, 100);
+  }
+
+  return {
+    targetNodeId: decision.targetNodeId,
+    targetPeerId: decision.targetPeerId ?? null,
+    targetLabel,
+    action: decision.action,
+    targetDomain: decision.targetDomain ?? null,
+    expectedDopamine,
+    expectedStress,
+    baselineDopamine: drives.dopamine,
+    baselineStress: drives.stress,
+    committedAt: timestamp,
+  };
+}
+
+export interface PredictionErrorEvaluation {
+  /** Prediction error magnitude [0..100] */
+  predictionError: number;
+  /** Signed dopamine surprise (actual - expected) */
+  dopamineError: number;
+  /** Signed stress surprise (actual - expected; positive means worse stress than expected) */
+  stressError: number;
+  /** Signed surprise valence [-1..1]: positive = better than expected, negative = worse */
+  surpriseValence: number;
+  /** True when predictionError >= HIGH_SURPRISE_THRESHOLD */
+  highSurprise: boolean;
+  /** Short human-readable description of the expectation mismatch */
+  summary: string;
+}
+
+/**
+ * Predictive Coding & Surprise:
+ * Computes predictionError (0..100) between the committed `expectedOutcome` and the
+ * actual physiological impact upon arrival/contact (or delayed betrayal fallout).
+ */
+export function computePredictionError(params: {
+  expected: ExpectedOutcome;
+  actualDopamine: number;
+  actualStress: number;
+}): PredictionErrorEvaluation {
+  const { expected, actualDopamine, actualStress } = params;
+
+  const dopamineError = actualDopamine - expected.expectedDopamine;
+  const stressError = actualStress - expected.expectedStress;
+
+  // Weight both dopamine shortfall/surplus and unexpected stress spikes into a 0..100 error score
+  const predictionError = clamp(
+    Math.round(Math.abs(dopamineError) * 1.45 + Math.abs(stressError) * 1.65),
+    0,
+    100
+  );
+
+  // Positive valence = more dopamine and/or less stress than expected
+  const surpriseValence = clamp((dopamineError - stressError) / 34, -1, 1);
+  const highSurprise = predictionError >= HIGH_SURPRISE_THRESHOLD;
+
+  let summary: string;
+  if (surpriseValence > 0.22) {
+    summary =
+      dopamineError >= Math.abs(stressError)
+        ? `Pleasant surprise at ${expected.targetLabel}: +${Math.round(dopamineError)} DA above expectation`
+        : `Pleasant relief at ${expected.targetLabel}: ${Math.round(-stressError)} less stress than expected`;
+  } else if (stressError >= 10 && dopamineError <= -8) {
+    summary = `Sharp mismatch at ${expected.targetLabel}: +${Math.round(stressError)} unexpected stress, ${Math.round(dopamineError)} DA`;
+  } else if (stressError >= 8) {
+    summary = `Unexpected stress (+${Math.round(stressError)}) at ${expected.targetLabel}`;
+  } else if (dopamineError <= -8) {
+    summary = `Underwhelming hit (${Math.round(dopamineError)} DA vs expected) at ${expected.targetLabel}`;
+  } else {
+    summary = `Outcome at ${expected.targetLabel} matched expectation`;
+  }
+
+  return {
+    predictionError,
+    dopamineError,
+    stressError,
+    surpriseValence,
+    highSurprise,
     summary,
   };
 }

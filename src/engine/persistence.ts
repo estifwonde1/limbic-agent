@@ -1,4 +1,10 @@
 import { HEURISTIC_TEMPLATES, MAX_LEARNED_HEURISTICS } from "./learning";
+import {
+  MAX_SYNAPSE_WEIGHT,
+  MIN_SYNAPSE_WEIGHT,
+  NEURON_SPECS,
+} from "./neural";
+import type { NeuralSynapse, NeuronId, SynapseTag } from "./neural/types";
 import type {
   CoreBeliefBiasKind,
   CoreSelfBelief,
@@ -15,6 +21,15 @@ export const PERSISTENCE_STORAGE_KEY = "autonomous-mind-sandbox:memory:v1";
 export const PERSISTENCE_SCHEMA_VERSION = 1;
 export const PERSISTENCE_DEBOUNCE_MS = 3000;
 
+export interface PersistedNeuralSnapshot {
+  synapses: NeuralSynapse[];
+  neuralHealth: number;
+  prunedCount: number;
+  sproutedCount: number;
+  traumaDampened: number;
+  lastStructuralEvent: string | null;
+}
+
 export interface PersistedEntityMemory {
   name: string;
   upbringing: UpbringingArchetype;
@@ -26,7 +41,9 @@ export interface PersistedEntityMemory {
   dominantPassion: PassionDomain | null;
   selfAwareness: number;
   stressSensitivity: number;
+  allostaticLoad?: number;
   plasticity: NeuroplasticityHistory;
+  neuralSnapshot?: PersistedNeuralSnapshot;
 }
 
 export interface PersistedMindMemory {
@@ -58,6 +75,9 @@ const VALID_BELIEF_KINDS = new Set<CoreBeliefBiasKind>([
 const VALID_HEURISTIC_PATTERNS = new Set<HeuristicPattern>(
   Object.keys(HEURISTIC_TEMPLATES) as HeuristicPattern[]
 );
+
+const VALID_NEURON_IDS = new Set<NeuronId>(NEURON_SPECS.map((n) => n.id));
+const VALID_SYNAPSE_TAGS = new Set<SynapseTag>(["baseline", "trauma", "sprouted"]);
 
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -112,7 +132,25 @@ export function extractPersistedEntityMemory(
     dominantPassion: entity.dominantPassion,
     selfAwareness: clamp(entity.selfAwareness, 8, 100),
     stressSensitivity: clamp(entity.stressSensitivity, 0.45, 2.0),
+    allostaticLoad: clamp(entity.allostaticLoad, 0, 100),
     plasticity: { ...entity.plasticity },
+    neuralSnapshot: {
+      synapses: entity.neuralNetwork.synapses.map((s) => ({
+        id: s.id,
+        from: s.from,
+        to: s.to,
+        weight: clamp(s.weight, MIN_SYNAPSE_WEIGHT, MAX_SYNAPSE_WEIGHT),
+        plasticity: clamp(s.plasticity, 0.05, 1),
+        age: Math.max(0, s.age),
+        fireCount: Math.max(0, Math.round(s.fireCount)),
+        tag: s.tag,
+      })),
+      neuralHealth: clamp(entity.neuralNetwork.neuralHealth, 10, 100),
+      prunedCount: Math.max(0, Math.round(entity.neuralNetwork.prunedCount)),
+      sproutedCount: Math.max(0, Math.round(entity.neuralNetwork.sproutedCount)),
+      traumaDampened: Math.max(0, Math.round(entity.neuralNetwork.traumaDampened)),
+      lastStructuralEvent: entity.neuralNetwork.lastStructuralEvent,
+    },
   };
 }
 
@@ -272,6 +310,57 @@ function sanitizePlasticity(
   };
 }
 
+function sanitizeNeuralSnapshot(raw: unknown): PersistedNeuralSnapshot | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.synapses) || obj.synapses.length === 0) return undefined;
+
+  const synapses: NeuralSynapse[] = [];
+  const seenPairs = new Set<string>();
+  let seq = 1;
+  for (const item of obj.synapses) {
+    if (!item || typeof item !== "object") continue;
+    const s = item as Record<string, unknown>;
+    const from = s.from as NeuronId;
+    const to = s.to as NeuronId;
+    if (!VALID_NEURON_IDS.has(from) || !VALID_NEURON_IDS.has(to)) continue;
+    const pairKey = `${from}->${to}`;
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
+
+    const tag =
+      typeof s.tag === "string" && VALID_SYNAPSE_TAGS.has(s.tag as SynapseTag)
+        ? (s.tag as SynapseTag)
+        : "baseline";
+    synapses.push({
+      id: typeof s.id === "string" && s.id ? s.id : `syn-${seq++}`,
+      from,
+      to,
+      weight: clamp(
+        typeof s.weight === "number" ? s.weight : 0.25,
+        MIN_SYNAPSE_WEIGHT,
+        MAX_SYNAPSE_WEIGHT
+      ),
+      plasticity: clamp(typeof s.plasticity === "number" ? s.plasticity : 0.7, 0.05, 1),
+      age: clamp(typeof s.age === "number" ? s.age : 10, 0, 1e7),
+      fireCount: Math.max(0, Math.round(typeof s.fireCount === "number" ? s.fireCount : 0)),
+      tag,
+    });
+  }
+
+  if (synapses.length === 0) return undefined;
+
+  return {
+    synapses: synapses.slice(0, 72),
+    neuralHealth: clamp(typeof obj.neuralHealth === "number" ? obj.neuralHealth : 75, 10, 100),
+    prunedCount: Math.max(0, Math.round(typeof obj.prunedCount === "number" ? obj.prunedCount : 0)),
+    sproutedCount: Math.max(0, Math.round(typeof obj.sproutedCount === "number" ? obj.sproutedCount : 0)),
+    traumaDampened: Math.max(0, Math.round(typeof obj.traumaDampened === "number" ? obj.traumaDampened : 0)),
+    lastStructuralEvent:
+      typeof obj.lastStructuralEvent === "string" ? obj.lastStructuralEvent : null,
+  };
+}
+
 function sanitizeEntityMemory(raw: unknown): PersistedEntityMemory | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -312,11 +401,17 @@ function sanitizeEntityMemory(raw: unknown): PersistedEntityMemory | null {
     dominantPassion,
     selfAwareness,
     stressSensitivity,
+    allostaticLoad: clamp(
+      typeof obj.allostaticLoad === "number" ? obj.allostaticLoad : 0,
+      0,
+      100
+    ),
     plasticity: sanitizePlasticity(
       obj.plasticity,
       selfAwareness,
       stressSensitivity
     ),
+    neuralSnapshot: sanitizeNeuralSnapshot(obj.neuralSnapshot),
   };
 }
 

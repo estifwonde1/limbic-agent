@@ -1,4 +1,5 @@
 import { computeBeliefModifiers, getTopCoreBelief } from "./beliefs";
+import { HIGH_SURPRISE_THRESHOLD } from "./foresight";
 import { formatMemoryTriggerLabel } from "./memory";
 import type {
   ArbitrationResult,
@@ -7,6 +8,7 @@ import type {
   DelayedTriggerEffect,
   Drives,
   EmotionalAppraisal,
+  LifeStage,
   NodeMemoryEntry,
   PassionDomain,
   PrimaryEmotion,
@@ -68,6 +70,22 @@ export interface EmotionalAppraisalInput {
   defenseMechanism?: DefenseMechanismState;
   relationships?: Record<string, RelationshipMemory>;
   previousEmotion?: PrimaryEmotion;
+  /** Active predictive coding error [0..100] */
+  predictionError?: number;
+  /** Signed surprise polarity [-1..1] */
+  surpriseValence?: number;
+  /** Concise predictive coding surprise summary */
+  surpriseSummary?: string | null;
+  /** Slow-accumulating physiological wear-and-tear [0..100] */
+  allostaticLoad?: number;
+  /** True when high allostatic load has triggered sudden 'numb' burnout until cleared */
+  allostaticBurnout?: boolean;
+  /** True when resting calmly in offline memory consolidation mode */
+  consolidating?: boolean;
+  /** Developmental awakening stage */
+  lifeStage?: LifeStage;
+  /** Average environmental familiarity [0..1] */
+  averageFamiliarity?: number;
 }
 
 /**
@@ -96,7 +114,61 @@ export function appraiseEmotion(
     defenseMechanism,
     relationships = {},
     previousEmotion,
+    predictionError = 0,
+    surpriseValence = 0,
+    surpriseSummary = null,
+    allostaticLoad = 0,
+    allostaticBurnout = false,
+    consolidating = false,
+    lifeStage = "autonomous",
+    averageFamiliarity = 1,
   } = input;
+
+  // Developmental Awakening & Orienting stages: stillness & unfamiliarity produce 'confused' appraisal
+  if (lifeStage === "awakening") {
+    const scores: Record<PrimaryEmotion, number> = {
+      in_flow: 0,
+      torn: 8,
+      anxious: Math.round(clamp(drives.stress * 0.45, 0, 34)),
+      confused: 78,
+      sad: 6,
+      numb: 10,
+      happy: 14,
+    };
+    return {
+      primary: "confused",
+      intensity: 78,
+      reason: "Registering internal state... everything is unfamiliar.",
+      secondary: null,
+      scores,
+    };
+  }
+
+  if (lifeStage === "orienting") {
+    const orientConfused = Math.round(clamp(72 - averageFamiliarity * 20, 56, 74));
+    const orientAnxious = Math.round(clamp(drives.stress * 0.48, 0, 42));
+    const scores: Record<PrimaryEmotion, number> = {
+      in_flow: 0,
+      torn: 12,
+      anxious: orientAnxious,
+      confused: orientConfused,
+      sad: 6,
+      numb: 8,
+      happy: 18,
+    };
+    return {
+      primary: "confused",
+      intensity: orientConfused,
+      reason:
+        "Orienting in stillness — scanning unfamiliar shapes from a distance.",
+      secondary: orientAnxious >= 35 ? "anxious" : null,
+      scores,
+    };
+  }
+
+  const highSurprise = predictionError >= HIGH_SURPRISE_THRESHOLD;
+  const positiveSurprise = highSurprise && surpriseValence > 0.2;
+  const aversiveSurprise = highSurprise && surpriseValence <= 0.2;
 
   const beliefMods = computeBeliefModifiers(coreBeliefs, drives);
   const topBelief = getTopCoreBelief(coreBeliefs);
@@ -179,6 +251,24 @@ export function appraiseEmotion(
     reasons.in_flow = "Pulled back toward a familiar warm Flow anchor.";
   }
 
+  // Predictive coding positive surprise spikes in_flow appraisal!
+  if (positiveSurprise) {
+    const surpriseInFlow = clamp(
+      52 + (predictionError - HIGH_SURPRISE_THRESHOLD) * 0.65 + surpriseValence * 18,
+      52,
+      96
+    );
+    if (surpriseInFlow > inFlowScore) {
+      inFlowScore = surpriseInFlow;
+      reasons.in_flow =
+        surpriseSummary ??
+        `Pleasant prediction breakthrough (${Math.round(predictionError)}% surprise) — locked into Flow.`;
+    }
+  }
+  if (allostaticBurnout) {
+    inFlowScore = clamp(inFlowScore - 26, 0, 100);
+  }
+
   // 2. TORN — Active deliberation/hesitation, high-risk self-deception, or trap pattern tension
   let tornScore = 0;
   if (hesitating) {
@@ -205,7 +295,11 @@ export function appraiseEmotion(
   } else if (activeDefense === "denial") {
     tornScore += 8 * defenseStrength;
   }
-  tornScore = clamp(tornScore + beliefMods.tornBias, 0, 100);
+  tornScore = clamp(
+    tornScore + beliefMods.tornBias - (allostaticBurnout ? 18 : 0),
+    0,
+    100
+  );
 
   if (hesitating) {
     reasons.torn = `Hesitating between Rational and Impulse (±${Math.round(scoreGap)} pts).`;
@@ -246,6 +340,7 @@ export function appraiseEmotion(
       beliefMods.anxiousBias +
       (nearDistrustedPeer ? 12 : 0) +
       (activeDefense === "withdrawal" ? 8 * defenseStrength : 0) -
+      (allostaticBurnout ? 14 : 0) -
       somaticSample.warmth * 10 -
       (nearTrustedPeer ? 8 : 0),
     0,
@@ -317,20 +412,56 @@ export function appraiseEmotion(
       ? 42
       : 0;
 
+  // Predictive coding aversive/unexpected surprise immediately spikes confused appraisal
+  const surpriseConfusion = aversiveSurprise
+    ? clamp(54 + (predictionError - HIGH_SURPRISE_THRESHOLD) * 0.72, 54, 96)
+    : 0;
+
+  // Unfamiliarity confusion during tentative/early autonomous exploration fades as familiarity grows
+  const unfamiliarityConfusion =
+    lifeStage === "tentative"
+      ? clamp((1 - averageFamiliarity) * 58, 16, 58)
+      : averageFamiliarity < 0.35
+        ? clamp((0.35 - averageFamiliarity) * 65, 0, 26)
+        : 0;
+
   const confusedScore = clamp(
     Math.max(
       mixedSomatic,
       frustConfusion,
       ambiguousTrap,
       aimlessDrift,
-      lowConfidenceConflict
+      lowConfidenceConflict,
+      surpriseConfusion,
+      unfamiliarityConfusion
     ) +
       (hesitating && selfAwareness < 40 ? 14 : 0),
     0,
     100
   );
 
-  if (mixedSomatic >= Math.max(frustConfusion, ambiguousTrap, aimlessDrift)) {
+  if (
+    surpriseConfusion > 0 &&
+    surpriseConfusion >=
+      Math.max(
+        mixedSomatic,
+        frustConfusion,
+        ambiguousTrap,
+        aimlessDrift,
+        unfamiliarityConfusion
+      )
+  ) {
+    reasons.confused =
+      surpriseSummary ??
+      `High prediction error (${Math.round(predictionError)}%) — actual outcome violated expectation.`;
+  } else if (
+    unfamiliarityConfusion >=
+      Math.max(mixedSomatic, frustConfusion, ambiguousTrap, aimlessDrift) &&
+    unfamiliarityConfusion >= 24
+  ) {
+    reasons.confused =
+      "Exploring unfamiliar surroundings — cautiously testing unknown stimuli.";
+  } else if (mixedSomatic >= Math.max(frustConfusion, ambiguousTrap, aimlessDrift)) {
     reasons.confused =
       "Mixed spatial memories — both somatic unease and Flow warmth linger here.";
   } else if (ambiguousTrap >= Math.max(frustConfusion, aimlessDrift) && targetMem) {
@@ -392,19 +523,31 @@ export function appraiseEmotion(
     drives.energy < 24 && drives.willpower < 34 && drives.dopamine < 36
       ? 52 + (24 - drives.energy) * 0.9
       : 0;
+  const allostaticNumbDrive = allostaticBurnout
+    ? clamp(86 + (allostaticLoad - 38) * 0.24, 86, 100)
+    : allostaticLoad >= 45
+      ? (allostaticLoad - 40) * 0.8
+      : 0;
 
   const numbScore = clamp(
-    Math.max(toleranceBlunt, boredomFlatness, burnoutFlatness) +
+    Math.max(toleranceBlunt, boredomFlatness, burnoutFlatness, allostaticNumbDrive) +
       (drives.boredom > 65 ? 8 : 0) +
       (activeDefense === "withdrawal" ? 12 * defenseStrength : 0) +
       (activeDefense === "denial" ? 8 * defenseStrength : 0) -
-      (flowActive ? 35 : 0) -
-      (hesitating ? 14 : 0),
+      (flowActive && !allostaticBurnout ? 35 : 0) -
+      (hesitating && !allostaticBurnout ? 14 : 0),
     0,
     100
   );
 
-  if (activeDefense === "withdrawal" && defenseStrength >= 0.45 && toleranceBlunt < 35) {
+  if (allostaticBurnout) {
+    reasons.numb = `Allostatic overload (${Math.round(allostaticLoad)}%) — sudden numb burnout until rest clears load.`;
+  } else if (
+    allostaticNumbDrive >= Math.max(toleranceBlunt, boredomFlatness, burnoutFlatness) &&
+    allostaticLoad >= 45
+  ) {
+    reasons.numb = `Rising allostatic load (${Math.round(allostaticLoad)}%) from masking stress — emotional flatness setting in.`;
+  } else if (activeDefense === "withdrawal" && defenseStrength >= 0.45 && toleranceBlunt < 35) {
     reasons.numb = "Withdrawal defense active — shutting down engagement to stay guarded.";
   } else if (toleranceBlunt >= Math.max(boredomFlatness, burnoutFlatness) && drives.tolerance >= 36) {
     reasons.numb = `High tolerance (${Math.round(drives.tolerance)}%) blunting reward returns to ${Math.round(
@@ -449,7 +592,9 @@ export function appraiseEmotion(
     100
   );
 
-  if (nearTrustedPeer && nearestRel && drives.stress < 48) {
+  if (consolidating && !allostaticBurnout && drives.stress < 42) {
+    reasons.happy = "Quiet rest consolidation — clearing wear-and-tear and integrating lessons.";
+  } else if (nearTrustedPeer && nearestRel && drives.stress < 48) {
     reasons.happy = `Steady and reassured near trusted peer ${
       nearestRel.peerName ?? nearestRel.peerId
     }.`;
@@ -468,23 +613,28 @@ export function appraiseEmotion(
     reasons.happy = "Balanced drives and calm mental clarity.";
   }
 
+  // During sudden allostatic 'numb' burnout, emotional flatness blunts acute arousal so 'numb' wins decisively
+  const burnoutCeiling = allostaticBurnout ? 74 : 100;
   const rawScores: Record<PrimaryEmotion, number> = {
-    in_flow: Math.round(inFlowScore),
-    torn: Math.round(tornScore),
-    anxious: Math.round(anxiousScore),
-    confused: Math.round(confusedScore),
-    sad: Math.round(sadScore),
+    in_flow: Math.min(burnoutCeiling, Math.round(inFlowScore)),
+    torn: Math.min(burnoutCeiling, Math.round(tornScore)),
+    anxious: Math.min(burnoutCeiling, Math.round(anxiousScore)),
+    confused: Math.min(burnoutCeiling, Math.round(confusedScore)),
+    sad: Math.min(burnoutCeiling, Math.round(sadScore)),
     numb: Math.round(numbScore),
-    happy: Math.round(happyScore),
+    happy: Math.min(burnoutCeiling, Math.round(happyScore)),
   };
 
   // Gentle hysteresis (+5) prevents jittery frame-to-frame flips between near-tied emotions
-  // while letting sharp states (in_flow, hesitating torn, sudden anxiety) win immediately.
+  // while letting sharp states (in_flow, hesitating torn, high surprise, allostatic numb burnout) win immediately.
   const ranked = PRIMARY_EMOTIONS.map((emotion) => {
     const hysteresis =
       previousEmotion === emotion &&
       !(flowActive && emotion !== "in_flow") &&
-      !(hesitating && emotion !== "torn")
+      !(hesitating && emotion !== "torn") &&
+      !(aversiveSurprise && emotion !== "confused") &&
+      !(positiveSurprise && emotion !== "in_flow") &&
+      !(allostaticBurnout && emotion !== "numb")
         ? 5
         : 0;
     return {

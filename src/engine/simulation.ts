@@ -7,9 +7,11 @@ import {
 import {
   arbitrateMinds,
   AVOIDANT_CROWD_RADIUS,
+  AWAKENING_THOUGHT,
   buildActiveThought,
   CHAOTIC_STRESS_PEER_THRESHOLD,
   clamp,
+  computeAllostaticWillpowerCap,
   createIdleDefenseState,
   createScheduledRegretSpike,
   DEFAULT_TUNING,
@@ -31,14 +33,18 @@ import {
   SOCIAL_PROXIMITY_RADIUS,
   stepHesitationState,
   stepScheduledRegretSpikes,
+  TENTATIVE_SPEED_MULTIPLIER,
   UPBRINGING_PROFILES,
   type PeerSnapshot,
 } from "./brain";
 import { appraiseEmotion } from "./emotion";
+import { buildExpectedOutcome, computePredictionError } from "./foresight";
 import {
+  consolidateMemoryIntoWisdom,
   decayVicariousObservations,
   learnFromFlowStabilization,
   learnFromMaskedTrapBetrayal,
+  learnFromPredictionError,
   learnFromRegretSpike,
   OBSERVATION_PERCEPTION_RADIUS,
   recordVicariousCrashObservation,
@@ -46,11 +52,29 @@ import {
   VICARIOUS_CAUTION_RADIUS,
 } from "./learning";
 import {
+  cloneFamiliarityMap,
+  computeAverageFamiliarity,
+  consolidateEmotionalMemories,
   createEmotionalMemory,
+  createEmptyFamiliarityMap,
   decayEmotionalMemories,
+  FAMILIARITY_RECOGNITION_THRESHOLD,
+  getNodeFamiliarity,
+  recordDirectInteractionFamiliarity,
   recordEmotionalMemory,
   sampleSomaticField,
+  updateProximityFamiliarity,
 } from "./memory";
+import {
+  applyHebbianPlasticity,
+  cloneNeuralNetworkState,
+  computeNeuromodulators,
+  createInitialNeuralNetwork,
+  propagateNeuralNetwork,
+  runStructuralRegeneration,
+  summarizeNeuralTelemetry,
+  type NeuralSensoryInput,
+} from "./neural";
 import {
   clearPersistedMindMemory,
   createDebouncedPersistenceSaver,
@@ -69,6 +93,7 @@ import type {
   DefenseMechanismType,
   Drives,
   Entity,
+  ExpectedOutcome,
   FeedbackPulse,
   HesitationState,
   MemoryTriggerType,
@@ -175,13 +200,28 @@ interface EntityRuntimeTracker {
   lastVicariousCrashNotice: Record<string, number>;
   wasInFlow: boolean;
   trailSampleAccum: number;
+  restSettleTime: number;
+  consolidationAccum: number;
+  lastConsolidationLogTime: number;
+  lastSurpriseLogTime: number;
+  lastNeurogenesisLogTime: number;
+  committedTargetKey: string | null;
+  chaoticExpectedMap: Record<string, ExpectedOutcome>;
+  /** Cooldown (s) until next stochastic softmax decision resampling epoch */
+  decisionSampleCooldown: number;
+  /** Phase timer (s) alternating tentative slow movement and brief cautious pauses */
+  tentativePhaseTimer: number;
+  /** Subtle gaze direction (+1 or -1) while paused in tentative stage */
+  tentativeGlanceDir: number;
+  /** Distant unknown node currently intersecting gaze during orienting */
+  scannedUnknownNode: WorldNode | null;
 }
 
 function createEmptyTracker(): EntityRuntimeTracker {
   return {
     lastLoggedMind: "rational",
-    lastLoggedActualAction: "wander",
-    lastLoggedRationalAction: "wander",
+    lastLoggedActualAction: "sense_self",
+    lastLoggedRationalAction: "sense_self",
     lastLoggedTargetId: null,
     lastLoggedPatternTension: false,
     lastLogTime: -10,
@@ -205,6 +245,17 @@ function createEmptyTracker(): EntityRuntimeTracker {
     lastVicariousCrashNotice: {},
     wasInFlow: false,
     trailSampleAccum: 0,
+    restSettleTime: 0,
+    consolidationAccum: 0,
+    lastConsolidationLogTime: -15,
+    lastSurpriseLogTime: -10,
+    lastNeurogenesisLogTime: -15,
+    committedTargetKey: null,
+    chaoticExpectedMap: {},
+    decisionSampleCooldown: 0,
+    tentativePhaseTimer: 1.5,
+    tentativeGlanceDir: 1,
+    scannedUnknownNode: null,
   };
 }
 
@@ -235,10 +286,22 @@ function createSeededRandom(seed: number): () => number {
   };
 }
 
+function createEntropySeed(nonce: number): number {
+  const perfBits =
+    typeof performance !== "undefined"
+      ? Math.floor(performance.now() * 1000) >>> 0
+      : 0;
+  const timeBits = Date.now() >>> 0;
+  const mathBits = Math.floor(Math.random() * 0xffffffff) >>> 0;
+  const nonceBits = Math.imul(nonce + 1, 0x9e3779b1) >>> 0;
+  return (timeBits ^ mathBits ^ perfBits ^ nonceBits) >>> 0 || 0x13579bdf;
+}
+
 export class AutonomousSimulation {
   private state: SimulationState;
   private config: SimulationConfig;
   private random: () => number;
+  private resetNonce = 0;
   private idCounter = 1;
   private entityCounter = 0;
   private nodeCounters: Record<NodeType, number> = {
@@ -262,6 +325,24 @@ export class AutonomousSimulation {
     this.random = createSeededRandom(seed);
     this.state = this.createEmptyWorld({ ...DEFAULT_TUNING });
     this.seedDefaultScenario(DEFAULT_UPBRINGING);
+  }
+
+  /**
+   * Re-seeds the PRNG with fresh wall-clock + Math.random entropy so every reset
+   * or newly started client life unfolds uniquely without repeating prior runs.
+   */
+  public reseedFresh(explicitSeed?: number): void {
+    this.resetNonce += 1;
+    const nextSeed =
+      explicitSeed !== undefined
+        ? explicitSeed >>> 0
+        : createEntropySeed(this.resetNonce);
+    this.random = createSeededRandom(nextSeed);
+  }
+
+  private jitterDrive(base: number, min: number, max: number): number {
+    const scale = 1 + (this.random() * 2 - 1) * 0.15;
+    return clamp(base * scale, min, max);
   }
 
   private nextId(prefix: string): string {
@@ -294,14 +375,31 @@ export class AutonomousSimulation {
     const id = this.nextId("ent");
     const name = `E${this.entityCounter}`;
 
+    const baseStress =
+      upbringing === "chaotic" ? 30 : upbringing === "strict" ? 26 : 18;
+    const baseTolerance = upbringing === "chaotic" ? 10 : 4;
+
+    // Non-repeating birth variance: subtle ±15% baseline drive offsets on every birth/reset
     const drives: Drives = {
-      energy: 72,
-      stress: upbringing === "chaotic" ? 30 : upbringing === "strict" ? 26 : 18,
-      dopamine: 46,
-      tolerance: upbringing === "chaotic" ? 10 : 4,
-      willpower: spec.baselineWillpower,
-      boredom: 20,
-      curiosity: 62,
+      energy: this.jitterDrive(72, 42, 95),
+      stress: this.jitterDrive(baseStress, 6, 60),
+      dopamine: this.jitterDrive(46, 26, 70),
+      tolerance: this.jitterDrive(baseTolerance, 0, 25),
+      willpower: this.jitterDrive(spec.baselineWillpower, 26, 95),
+      boredom: this.jitterDrive(20, 6, 40),
+      curiosity: this.jitterDrive(62, 36, 86),
+    };
+
+    const heading = this.random() * Math.PI * 2;
+    const awakeningDuration = 3.0 + this.random() * 2.0; // ~3-5s stationary self-sensing
+    const orientingDuration = 4.0 + this.random() * 2.0; // ~4-6s stationary gaze scan
+    const orientScanDir = this.random() < 0.5 ? -1 : 1;
+    const orientScanSpeed = 0.45 + this.random() * 0.28;
+    const familiarityMap = createEmptyFamiliarityMap();
+    const interoception = {
+      energySensed: drives.energy,
+      stressSensed: drives.stress,
+      baselinePulse: 0.5,
     };
 
     const skills = { art: 0, science: 0, rhythm: 0 };
@@ -339,7 +437,7 @@ export class AutonomousSimulation {
       worldHeight: this.config.worldHeight,
       timeSinceLastReward: 5,
       previousActiveMind: "rational",
-      previousRationalAction: "wander",
+      previousRationalAction: "sense_self",
       previousTargetNodeId: null,
       tuning,
       regret: 0,
@@ -358,6 +456,16 @@ export class AutonomousSimulation {
       vicariousObservations: [],
       socialState: initialSocialState,
       previousDefense: createIdleDefenseState(),
+      lifeStage: "awakening",
+      stageAge: 0,
+      agencyLevel: 0,
+      isTentativePaused: false,
+      scannedUnknownNode: null,
+      familiarityMap,
+      averageFamiliarity: 0,
+      entityHeading: heading,
+      random: this.random,
+      allowStochasticResample: true,
     });
 
     const initialEmotion = appraiseEmotion({
@@ -377,15 +485,32 @@ export class AutonomousSimulation {
       coreBeliefs: initialBeliefs,
       defenseMechanism: arbitration.defenseMechanism,
       relationships: {},
+      lifeStage: "awakening",
+      averageFamiliarity: 0,
     });
+
+    const initialNeural = createInitialNeuralNetwork(upbringing, this.random);
+    const initialNeuralTelemetry = summarizeNeuralTelemetry(initialNeural);
 
     const entity: Entity = {
       id,
       name,
       position: { ...position },
       velocity: { x: 0, y: 0 },
-      heading: this.random() * Math.PI * 2,
+      heading,
       radius: 13,
+      lifeStage: "awakening",
+      lifeAge: 0,
+      stageAge: 0,
+      awakeningDuration,
+      orientingDuration,
+      orientScanDir,
+      orientScanSpeed,
+      isTentativePaused: false,
+      interoception,
+      familiarityMap,
+      averageFamiliarity: 0,
+      agencyLevel: 0,
       upbringing,
       baselineWillpower: spec.baselineWillpower,
       stressSensitivity: spec.stressSensitivity,
@@ -402,12 +527,24 @@ export class AutonomousSimulation {
       emotionalInertia: 0,
       cognitiveState: arbitration.cognitiveState,
       emotion: initialEmotion,
+      expectedOutcome: null,
+      predictionError: 0,
+      surpriseValence: 0,
+      surpriseSummary: null,
+      surpriseTimer: 0,
+      allostaticLoad: 0,
+      allostaticBurnout: false,
+      consolidating: false,
+      consolidationProgress: 0,
+      lastConsolidationSummary: null,
       defenseMechanism: arbitration.defenseMechanism,
       activeThought: arbitration.thought,
       coreBeliefs: initialBeliefs,
       learnedHeuristics: [],
       vicariousObservations: [],
       plasticity: initialPlasticity,
+      neuralNetwork: initialNeural,
+      neuralTelemetry: initialNeuralTelemetry,
       relationships: {},
       hesitation: createIdleHesitation(),
       emotionalMemory: [],
@@ -457,10 +594,8 @@ export class AutonomousSimulation {
     this.addNode("science", { x: w * 0.56, y: h * 0.52 });
     this.addNode("rhythm", { x: w * 0.38, y: h * 0.78 });
 
-    const firstEntity = this.spawnEntity(initialUpbringing, {
-      x: w * 0.46,
-      y: h * 0.48,
-    });
+    // Randomize starting coordinates in open space away from nodes so every life begins uniquely
+    const firstEntity = this.spawnEntity(initialUpbringing);
     if (firstEntity) {
       this.state.selectedEntityId = firstEntity.id;
     }
@@ -483,18 +618,32 @@ export class AutonomousSimulation {
         y: clamp(explicitPos.y, 42, h - 42),
       };
     } else {
-      // Pick a clear spot near center-ish not overlapping existing entities
-      pos = { x: w * 0.5, y: h * 0.5 };
-      for (let attempt = 0; attempt < 12; attempt++) {
+      // Pick randomized open coordinates clear of existing entities & world nodes
+      // so the entity wakes up in stillness with 0 familiarity
+      pos = {
+        x: clamp(w * (0.22 + this.random() * 0.56), 54, w - 54),
+        y: clamp(h * (0.2 + this.random() * 0.6), 54, h - 54),
+      };
+      let bestClearance = -Infinity;
+      for (let attempt = 0; attempt < 24; attempt++) {
         const candidate: Vec2 = {
-          x: clamp(w * (0.28 + this.random() * 0.44), 48, w - 48),
-          y: clamp(h * (0.26 + this.random() * 0.48), 48, h - 48),
+          x: clamp(w * (0.18 + this.random() * 0.64), 54, w - 54),
+          y: clamp(h * (0.18 + this.random() * 0.64), 54, h - 54),
         };
         const minEntityDist = this.state.entities.reduce(
           (min, e) => Math.min(min, distance(e.position, candidate)),
           Infinity
         );
-        if (minEntityDist > 75) {
+        const minNodeMargin = this.state.nodes.reduce(
+          (min, n) => Math.min(min, distance(n.position, candidate) - n.radius),
+          Infinity
+        );
+        const clearance = Math.min(minEntityDist, minNodeMargin);
+        if (clearance > bestClearance) {
+          bestClearance = clearance;
+          pos = candidate;
+        }
+        if (minEntityDist > 82 && minNodeMargin > 64) {
           pos = candidate;
           break;
         }
@@ -542,6 +691,19 @@ export class AutonomousSimulation {
       vicariousObservations: entity.vicariousObservations,
       socialState: entity.socialState,
       previousDefense: entity.defenseMechanism,
+      currentEmotion: entity.emotion.primary,
+      allostaticLoad: entity.allostaticLoad,
+      allostaticBurnout: entity.allostaticBurnout,
+      lifeStage: entity.lifeStage,
+      stageAge: entity.stageAge,
+      agencyLevel: entity.agencyLevel,
+      isTentativePaused: entity.isTentativePaused,
+      scannedUnknownNode: null,
+      familiarityMap: entity.familiarityMap,
+      averageFamiliarity: entity.averageFamiliarity,
+      entityHeading: entity.heading,
+      random: this.random,
+      allowStochasticResample: true,
     });
     entity.cognitiveState = entity.arbitration.cognitiveState;
     entity.defenseMechanism = entity.arbitration.defenseMechanism;
@@ -563,6 +725,10 @@ export class AutonomousSimulation {
       coreBeliefs: entity.coreBeliefs,
       defenseMechanism: entity.defenseMechanism,
       relationships: entity.relationships,
+      allostaticLoad: entity.allostaticLoad,
+      allostaticBurnout: entity.allostaticBurnout,
+      lifeStage: entity.lifeStage,
+      averageFamiliarity: entity.averageFamiliarity,
     });
 
     const tracker = this.getTracker(entity.id);
@@ -669,6 +835,8 @@ export class AutonomousSimulation {
     entity.plasticity.awarenessDrift = 0;
     entity.plasticity.sensitivityDrift = 0;
     entity.affinities = generateHiddenAffinities(upbringing, this.random);
+    entity.neuralNetwork = createInitialNeuralNetwork(upbringing, this.random);
+    entity.neuralTelemetry = summarizeNeuralTelemetry(entity.neuralNetwork);
 
     const peers = this.buildPeerSnapshots(entity.id);
     entity.arbitration = arbitrateMinds({
@@ -706,6 +874,16 @@ export class AutonomousSimulation {
       vicariousObservations: entity.vicariousObservations,
       socialState: entity.socialState,
       previousDefense: entity.defenseMechanism,
+      lifeStage: entity.lifeStage,
+      stageAge: entity.stageAge,
+      agencyLevel: entity.agencyLevel,
+      isTentativePaused: entity.isTentativePaused,
+      scannedUnknownNode: this.getTracker(entity.id).scannedUnknownNode,
+      familiarityMap: entity.familiarityMap,
+      averageFamiliarity: entity.averageFamiliarity,
+      entityHeading: entity.heading,
+      random: this.random,
+      allowStochasticResample: true,
     });
     entity.cognitiveState = entity.arbitration.cognitiveState;
     entity.defenseMechanism = entity.arbitration.defenseMechanism;
@@ -728,6 +906,14 @@ export class AutonomousSimulation {
       defenseMechanism: entity.defenseMechanism,
       relationships: entity.relationships,
       previousEmotion: entity.emotion.primary,
+      predictionError: entity.surpriseTimer > 0 ? entity.predictionError : 0,
+      surpriseValence: entity.surpriseValence,
+      surpriseSummary: entity.surpriseSummary,
+      allostaticLoad: entity.allostaticLoad,
+      allostaticBurnout: entity.allostaticBurnout,
+      consolidating: entity.consolidating,
+      lifeStage: entity.lifeStage,
+      averageFamiliarity: entity.averageFamiliarity,
     });
 
     this.addPulse(
@@ -804,7 +990,34 @@ export class AutonomousSimulation {
         ? profile.coreBeliefs.map((b) => ({ ...b }))
         : createInitialCoreBeliefs(profile.upbringing, this.state.time);
     entity.plasticity = { ...profile.plasticity };
-    entity.drives.willpower = clamp(spec.baselineWillpower, 10, 100);
+    entity.allostaticLoad = clamp(profile.allostaticLoad ?? 0, 0, 100);
+    entity.allostaticBurnout = entity.allostaticLoad >= 72;
+    entity.neuralNetwork = createInitialNeuralNetwork(
+      profile.upbringing,
+      this.random
+    );
+    if (profile.neuralSnapshot) {
+      entity.neuralNetwork.synapses = profile.neuralSnapshot.synapses.map((s) => ({
+        ...s,
+      }));
+      entity.neuralNetwork.neuralHealth = profile.neuralSnapshot.neuralHealth;
+      entity.neuralNetwork.prunedCount = profile.neuralSnapshot.prunedCount;
+      entity.neuralNetwork.sproutedCount = profile.neuralSnapshot.sproutedCount;
+      entity.neuralNetwork.traumaDampened = profile.neuralSnapshot.traumaDampened;
+      entity.neuralNetwork.lastStructuralEvent =
+        profile.neuralSnapshot.lastStructuralEvent;
+      entity.neuralNetwork.nextSynapseSeq =
+        entity.neuralNetwork.synapses.length + 12;
+    }
+    entity.neuralTelemetry = summarizeNeuralTelemetry(entity.neuralNetwork);
+    const restoredWillpowerCap = computeAllostaticWillpowerCap(
+      entity.allostaticLoad
+    );
+    entity.drives.willpower = clamp(
+      Math.min(spec.baselineWillpower, restoredWillpowerCap),
+      10,
+      100
+    );
 
     const peers = this.buildPeerSnapshots(entity.id);
     entity.arbitration = arbitrateMinds({
@@ -842,6 +1055,19 @@ export class AutonomousSimulation {
       vicariousObservations: entity.vicariousObservations,
       socialState: entity.socialState,
       previousDefense: entity.defenseMechanism,
+      currentEmotion: entity.emotion.primary,
+      allostaticLoad: entity.allostaticLoad,
+      allostaticBurnout: entity.allostaticBurnout,
+      lifeStage: entity.lifeStage,
+      stageAge: entity.stageAge,
+      agencyLevel: entity.agencyLevel,
+      isTentativePaused: entity.isTentativePaused,
+      scannedUnknownNode: null,
+      familiarityMap: entity.familiarityMap,
+      averageFamiliarity: entity.averageFamiliarity,
+      entityHeading: entity.heading,
+      random: this.random,
+      allowStochasticResample: true,
     });
     entity.cognitiveState = entity.arbitration.cognitiveState;
     entity.defenseMechanism = entity.arbitration.defenseMechanism;
@@ -863,6 +1089,10 @@ export class AutonomousSimulation {
       coreBeliefs: entity.coreBeliefs,
       defenseMechanism: entity.defenseMechanism,
       relationships: entity.relationships,
+      allostaticLoad: entity.allostaticLoad,
+      allostaticBurnout: entity.allostaticBurnout,
+      lifeStage: entity.lifeStage,
+      averageFamiliarity: entity.averageFamiliarity,
     });
 
     const maxSkill = Math.max(
@@ -930,6 +1160,11 @@ export class AutonomousSimulation {
         spec.baselineSelfAwareness,
         spec.stressSensitivity
       );
+      entity.neuralNetwork = createInitialNeuralNetwork(
+        entity.upbringing,
+        this.random
+      );
+      entity.neuralTelemetry = summarizeNeuralTelemetry(entity.neuralNetwork);
       entity.emotionalMemory = [];
       entity.nodeMemory = {};
       entity.scheduledRegretSpikes = [];
@@ -937,11 +1172,44 @@ export class AutonomousSimulation {
       entity.pendingDissonanceTimer = 0;
       entity.pendingDissonanceLabel = null;
       entity.activeRationalization = null;
+      entity.expectedOutcome = null;
+      entity.predictionError = 0;
+      entity.surpriseValence = 0;
+      entity.surpriseSummary = null;
+      entity.surpriseTimer = 0;
+      entity.allostaticLoad = 0;
+      entity.allostaticBurnout = false;
+      entity.consolidating = false;
+      entity.consolidationProgress = 0;
+      entity.lastConsolidationSummary = null;
+      entity.lifeStage = "awakening";
+      entity.lifeAge = 0;
+      entity.stageAge = 0;
+      entity.awakeningDuration = 3.0 + this.random() * 2.0;
+      entity.orientingDuration = 4.0 + this.random() * 2.0;
+      entity.orientScanDir = this.random() < 0.5 ? -1 : 1;
+      entity.orientScanSpeed = 0.45 + this.random() * 0.28;
+      entity.isTentativePaused = false;
+      entity.agencyLevel = 0;
+      entity.velocity = { x: 0, y: 0 };
+      entity.familiarityMap = createEmptyFamiliarityMap();
+      entity.averageFamiliarity = 0;
+      entity.interoception = {
+        energySensed: entity.drives.energy,
+        stressSensed: entity.drives.stress,
+        baselinePulse: 0.5,
+      };
 
       const tracker = this.getTracker(entity.id);
       tracker.lastVicariousFlowNotice = {};
       tracker.lastVicariousCrashNotice = {};
       tracker.wasInFlow = false;
+      tracker.restSettleTime = 0;
+      tracker.consolidationAccum = 0;
+      tracker.committedTargetKey = null;
+      tracker.chaoticExpectedMap = {};
+      tracker.decisionSampleCooldown = 0;
+      tracker.scannedUnknownNode = null;
 
       const peers = this.buildPeerSnapshots(entity.id);
       entity.arbitration = arbitrateMinds({
@@ -960,7 +1228,7 @@ export class AutonomousSimulation {
         worldHeight: this.state.worldHeight,
         timeSinceLastReward: entity.timeSinceLastReward,
         previousActiveMind: "rational",
-        previousRationalAction: "wander",
+        previousRationalAction: "sense_self",
         previousTargetNodeId: null,
         tuning: this.state.tuning,
         regret: 0,
@@ -979,6 +1247,16 @@ export class AutonomousSimulation {
         vicariousObservations: [],
         socialState: entity.socialState,
         previousDefense: createIdleDefenseState(),
+        lifeStage: entity.lifeStage,
+        stageAge: entity.stageAge,
+        agencyLevel: entity.agencyLevel,
+        isTentativePaused: false,
+        scannedUnknownNode: null,
+        familiarityMap: entity.familiarityMap,
+        averageFamiliarity: 0,
+        entityHeading: entity.heading,
+        random: this.random,
+        allowStochasticResample: true,
       });
       entity.cognitiveState = entity.arbitration.cognitiveState;
       entity.defenseMechanism = entity.arbitration.defenseMechanism;
@@ -1000,6 +1278,8 @@ export class AutonomousSimulation {
         coreBeliefs: entity.coreBeliefs,
         defenseMechanism: entity.defenseMechanism,
         relationships: entity.relationships,
+        lifeStage: entity.lifeStage,
+        averageFamiliarity: 0,
       });
 
       this.addPulse(
@@ -1045,6 +1325,9 @@ export class AutonomousSimulation {
     const selected = this.getSelectedEntity();
     const preservedUpbringing = selected?.upbringing ?? DEFAULT_UPBRINGING;
 
+    // Fresh non-repeating entropy on every reset so coordinates, heading, drives, synapses & choices always vary
+    this.reseedFresh();
+
     this.idCounter = 1;
     this.entityCounter = 0;
     this.nodeCounters = {
@@ -1075,6 +1358,11 @@ export class AutonomousSimulation {
       entity.nodeMemory = {};
       entity.delayedEffects = [];
       entity.habituation = {};
+      entity.familiarityMap.nodes = {};
+      entity.averageFamiliarity = computeAverageFamiliarity(
+        entity.familiarityMap,
+        this.state.nodes
+      );
       this.pushLog(entity, "event", "Cleared all world nodes and node memory.");
     }
   }
@@ -1105,6 +1393,14 @@ export class AutonomousSimulation {
 
     this.state.nodes.push(node);
 
+    // Newly spawned nodes start at 0.0 familiarity ('unknown_stimulus') for all entities
+    for (const entity of this.state.entities) {
+      entity.averageFamiliarity = computeAverageFamiliarity(
+        entity.familiarityMap,
+        this.state.nodes
+      );
+    }
+
     if (this.state.time > 0.05) {
       this.addPulse(type, clampedPos.x, clampedPos.y, `Spawned ${node.label}`);
     }
@@ -1130,6 +1426,11 @@ export class AutonomousSimulation {
     for (const entity of this.state.entities) {
       delete entity.nodeMemory[removed.id];
       delete entity.habituation[removed.id];
+      delete entity.familiarityMap.nodes[removed.id];
+      entity.averageFamiliarity = computeAverageFamiliarity(
+        entity.familiarityMap,
+        this.state.nodes
+      );
     }
     return removed;
   }
@@ -1203,6 +1504,8 @@ export class AutonomousSimulation {
           ...e,
           position: { ...e.position },
           velocity: { ...e.velocity },
+          interoception: { ...e.interoception },
+          familiarityMap: cloneFamiliarityMap(e.familiarityMap),
           affinities: { ...e.affinities },
           skills: { ...e.skills },
           drives: { ...e.drives },
@@ -1238,6 +1541,12 @@ export class AutonomousSimulation {
               step2: { ...e.arbitration.impulseForesight.step2 },
             },
             defenseMechanism: { ...e.arbitration.defenseMechanism },
+            moodPerceptionBias: e.arbitration.moodPerceptionBias
+              ? { ...e.arbitration.moodPerceptionBias }
+              : undefined,
+            neuralReadout: e.arbitration.neuralReadout
+              ? { ...e.arbitration.neuralReadout }
+              : undefined,
             somaticSample: {
               ...e.arbitration.somaticSample,
               dominantMemory: e.arbitration.somaticSample.dominantMemory
@@ -1255,9 +1564,21 @@ export class AutonomousSimulation {
             ...e.emotion,
             scores: { ...e.emotion.scores },
           },
+          expectedOutcome: e.expectedOutcome ? { ...e.expectedOutcome } : null,
           defenseMechanism: { ...e.defenseMechanism },
           coreBeliefs: e.coreBeliefs.map((b) => ({ ...b })),
           learnedHeuristics: e.learnedHeuristics.map((h) => ({ ...h })),
+          neuralNetwork: cloneNeuralNetworkState(e.neuralNetwork),
+          neuralTelemetry: {
+            ...e.neuralTelemetry,
+            dominantPathway: e.neuralTelemetry.dominantPathway
+              ? { ...e.neuralTelemetry.dominantPathway }
+              : null,
+            counterPathway: e.neuralTelemetry.counterPathway
+              ? { ...e.neuralTelemetry.counterPathway }
+              : null,
+            modulators: { ...e.neuralTelemetry.modulators },
+          },
           vicariousObservations: e.vicariousObservations.map((o) => ({
             ...o,
             sourcePosition: o.sourcePosition ? { ...o.sourcePosition } : undefined,
@@ -1616,9 +1937,175 @@ export class AutonomousSimulation {
     const tracker = this.getTracker(entity.id);
     const tuning = this.state.tuning;
 
+    // 0. Developmental Awakening Stages & Internal Self-Sensing (Interoception)
+    entity.lifeAge += dt;
+    entity.stageAge += dt;
+    entity.interoception = {
+      energySensed: drives.energy,
+      stressSensed: drives.stress,
+      baselinePulse: 0.5 + 0.5 * Math.sin(entity.lifeAge * 2.6),
+    };
+
+    if (entity.lifeStage === "awakening") {
+      entity.velocity.x = 0;
+      entity.velocity.y = 0;
+      entity.agencyLevel = 0;
+      entity.isTentativePaused = false;
+      tracker.scannedUnknownNode = null;
+
+      if (entity.stageAge >= entity.awakeningDuration) {
+        entity.lifeStage = "orienting";
+        entity.stageAge = 0;
+        entity.agencyLevel = 0.08;
+        this.addPulse(
+          "pattern",
+          entity.position.x,
+          entity.position.y - 24,
+          "Orienting Gaze"
+        );
+        this.pushLog(
+          entity,
+          "event",
+          "Internal self-sensing settled — rotating gaze in place to scan unfamiliar surroundings."
+        );
+      }
+    } else if (entity.lifeStage === "orienting") {
+      entity.velocity.x = 0;
+      entity.velocity.y = 0;
+      entity.agencyLevel = 0.08;
+      entity.isTentativePaused = false;
+
+      // Slowly rotate gaze/perception angle in place to scan distant unknown stimuli
+      const scanSpeed = tracker.scannedUnknownNode
+        ? entity.orientScanSpeed * 0.48
+        : entity.orientScanSpeed;
+      entity.heading =
+        (entity.heading + entity.orientScanDir * scanSpeed * dt + Math.PI * 2) %
+        (Math.PI * 2);
+
+      if (entity.stageAge >= entity.orientingDuration) {
+        entity.lifeStage = "tentative";
+        entity.stageAge = 0;
+        entity.agencyLevel = 0.25;
+        entity.isTentativePaused = false;
+        tracker.tentativePhaseTimer = 1.3 + this.random() * 1.1;
+        tracker.decisionSampleCooldown = 0;
+        this.addPulse(
+          "pattern",
+          entity.position.x,
+          entity.position.y - 24,
+          "Tentative Exploration"
+        );
+        this.pushLog(
+          entity,
+          "event",
+          "Orientation complete — taking slow tentative steps as curiosity begins overcoming strangeness."
+        );
+      }
+    } else if (entity.lifeStage === "tentative") {
+      // Frequent brief pauses during tentative movement as curiosity overcomes initial strangeness
+      tracker.tentativePhaseTimer -= dt;
+      if (tracker.tentativePhaseTimer <= 0) {
+        entity.isTentativePaused = !entity.isTentativePaused;
+        if (entity.isTentativePaused) {
+          tracker.tentativePhaseTimer = 0.65 + this.random() * 0.8;
+          tracker.tentativeGlanceDir = this.random() < 0.5 ? -1 : 1;
+        } else {
+          tracker.tentativePhaseTimer = 1.45 + this.random() * 1.35;
+          tracker.decisionSampleCooldown = 0;
+        }
+      }
+      if (entity.isTentativePaused) {
+        entity.heading =
+          (entity.heading + tracker.tentativeGlanceDir * 0.36 * dt + Math.PI * 2) %
+          (Math.PI * 2);
+      }
+
+      entity.agencyLevel = clamp(0.25 + entity.averageFamiliarity * 1.15, 0.25, 0.55);
+
+      const recognizedNodesCount = this.state.nodes.filter(
+        (n) =>
+          getNodeFamiliarity(entity.familiarityMap, n.id) >=
+          FAMILIARITY_RECOGNITION_THRESHOLD
+      ).length;
+      const readyForAutonomy =
+        entity.averageFamiliarity >= 0.24 ||
+        (recognizedNodesCount >= 2 && entity.averageFamiliarity >= 0.16) ||
+        (this.state.nodes.length === 0 && entity.stageAge >= 12) ||
+        (entity.stageAge >= 22 && entity.averageFamiliarity >= 0.12);
+
+      if (readyForAutonomy) {
+        entity.lifeStage = "autonomous";
+        entity.stageAge = 0;
+        entity.isTentativePaused = false;
+        entity.agencyLevel = clamp(0.58 + entity.averageFamiliarity * 0.5, 0.58, 1);
+        tracker.decisionSampleCooldown = 0;
+        this.addPulse(
+          "flow",
+          entity.position.x,
+          entity.position.y - 26,
+          "Autonomous Agency"
+        );
+        this.pushLog(
+          entity,
+          "event",
+          `Environmental familiarity reached ${Math.round(
+            entity.averageFamiliarity * 100
+          )}% — autonomous agency unlocking.`
+        );
+      }
+    } else {
+      entity.isTentativePaused = false;
+      entity.agencyLevel = clamp(
+        0.55 +
+          entity.averageFamiliarity * 0.72 +
+          Math.min(0.16, entity.stageAge * 0.008),
+        0.55,
+        1.0
+      );
+    }
+
+    // 0b. Earned Familiarity: gaze scan (orienting) & proximity observation (tentative/autonomous)
+    const famUpdate = updateProximityFamiliarity({
+      familiarityMap: entity.familiarityMap,
+      entityPos: entity.position,
+      entityHeading: entity.heading,
+      nodes: this.state.nodes,
+      worldWidth: this.state.worldWidth,
+      worldHeight: this.state.worldHeight,
+      lifeStage: entity.lifeStage,
+      dt,
+    });
+    tracker.scannedUnknownNode = famUpdate.scannedUnknownNode;
+    entity.averageFamiliarity = computeAverageFamiliarity(
+      entity.familiarityMap,
+      this.state.nodes
+    );
+
+    if (famUpdate.newlyRecognizedNodeIds.length > 0) {
+      tracker.decisionSampleCooldown = 0;
+      for (const nodeId of famUpdate.newlyRecognizedNodeIds) {
+        const node = this.state.nodes.find((n) => n.id === nodeId);
+        if (node) {
+          this.addPulse(
+            node.type,
+            node.position.x,
+            node.position.y - node.radius - 10,
+            `Identified: ${node.label}`
+          );
+          this.pushLog(
+            entity,
+            "learning",
+            `Observed unknown stimulus up close — recognized ${node.label} (functional appraisal unlocked).`
+          );
+        }
+      }
+    }
+
     // 1. Refresh wander target if reached
     if (distance(entity.position, entity.wanderTarget) < 28) {
       entity.wanderTarget = this.pickWanderTarget(entity.position);
+      tracker.decisionSampleCooldown = 0;
     }
 
     // 2. Process delayed masked-trigger spikes
@@ -1629,6 +2116,51 @@ export class AutonomousSimulation {
     const prevActiveMind = entity.arbitration.activeMind;
     const prevRationalAction = entity.arbitration.rational.action;
     const prevTargetNodeId = entity.arbitration.rational.targetNodeId;
+    const prevImpulseAction = entity.arbitration.impulse.action;
+    const prevImpulseTargetId = entity.arbitration.impulse.targetNodeId;
+
+    // Stochastic softmax decision resampling cadence (avoids 60Hz flickering while keeping every life unique)
+    tracker.decisionSampleCooldown -= dt;
+    const allowStochasticResample =
+      tracker.decisionSampleCooldown <= 0 ||
+      (entity.surpriseTimer > 0 && entity.predictionError >= 30);
+    if (allowStochasticResample) {
+      tracker.decisionSampleCooldown =
+        entity.lifeStage === "tentative"
+          ? 0.95 + this.random() * 0.85
+          : 1.05 + this.random() * 0.9;
+    }
+
+    // Decay predictive-coding surprise salience timer smoothly
+    if (entity.surpriseTimer > 0) {
+      entity.surpriseTimer = Math.max(0, entity.surpriseTimer - dt);
+      if (entity.surpriseTimer === 0) {
+        entity.predictionError = Math.max(0, entity.predictionError - 24 * dt);
+      }
+    } else if (entity.predictionError > 0) {
+      entity.predictionError = Math.max(0, entity.predictionError - 18 * dt);
+      if (entity.predictionError === 0) {
+        entity.surpriseValence = 0;
+        entity.surpriseSummary = null;
+      }
+    }
+
+    // 2b. Propagate 28-neuron continuous-activation neural network modulated by DA/Cortisol/Serotonin
+    const modulators = computeNeuromodulators({
+      dopamine: drives.dopamine,
+      stress: drives.stress,
+      energy: drives.energy,
+      regret: entity.regret,
+      allostaticLoad: entity.allostaticLoad,
+      inFlowState: entity.inFlowState,
+      consolidating: entity.consolidating,
+    });
+    const sensoryInput = this.buildNeuralSensoryInput(entity);
+    const neuralReadout = propagateNeuralNetwork(
+      entity.neuralNetwork,
+      sensoryInput,
+      modulators
+    );
 
     const arbitration = arbitrateMinds({
       entityPos: entity.position,
@@ -1665,13 +2197,73 @@ export class AutonomousSimulation {
       vicariousObservations: entity.vicariousObservations,
       socialState: entity.socialState,
       previousDefense: entity.defenseMechanism,
+      currentEmotion: entity.emotion.primary,
+      allostaticLoad: entity.allostaticLoad,
+      allostaticBurnout: entity.allostaticBurnout,
+      predictionError: entity.predictionError,
+      surpriseActive: entity.surpriseTimer > 0,
+      consolidating: entity.consolidating,
+      neuralReadout,
       dt,
+      lifeStage: entity.lifeStage,
+      stageAge: entity.stageAge,
+      agencyLevel: entity.agencyLevel,
+      isTentativePaused: entity.isTentativePaused,
+      scannedUnknownNode: tracker.scannedUnknownNode,
+      familiarityMap: entity.familiarityMap,
+      averageFamiliarity: entity.averageFamiliarity,
+      entityHeading: entity.heading,
+      random: this.random,
+      allowStochasticResample,
+      previousImpulseAction: prevImpulseAction,
+      previousImpulseTargetId: prevImpulseTargetId,
     });
     entity.arbitration = arbitration;
     entity.defenseMechanism = arbitration.defenseMechanism;
     entity.inFlowState = arbitration.flowActive;
     entity.flowDomain = arbitration.flowDomain;
     entity.frustrated = arbitration.frustrationActive;
+
+    // 3a. Predictive Coding: record expectedOutcome (expectedDopamine, expectedStress) when committing to a target
+    const chosenTargetId =
+      arbitration.chosen.targetNodeId ?? arbitration.chosen.targetPeerId ?? null;
+    const isTargetAction =
+      chosenTargetId !== null &&
+      arbitration.chosen.action !== "sense_self" &&
+      arbitration.chosen.action !== "scan_surroundings" &&
+      arbitration.chosen.action !== "investigate_unknown" &&
+      arbitration.chosen.action !== "avoid_trap" &&
+      arbitration.chosen.action !== "social_drift" &&
+      arbitration.chosen.action !== "wander";
+    if (isTargetAction) {
+      const targetKey = `${arbitration.chosen.action}:${chosenTargetId}`;
+      if (tracker.committedTargetKey !== targetKey) {
+        tracker.committedTargetKey = targetKey;
+        const targetNode = arbitration.chosen.targetNodeId
+          ? this.state.nodes.find((n) => n.id === arbitration.chosen.targetNodeId)
+          : undefined;
+        const targetPeer = arbitration.chosen.targetPeerId
+          ? this.state.entities.find((e) => e.id === arbitration.chosen.targetPeerId)
+          : undefined;
+        const targetLabel =
+          targetNode?.label ??
+          targetPeer?.name ??
+          formatActionLabel(
+            arbitration.chosen.action,
+            arbitration.chosen.targetDomain
+          );
+        entity.expectedOutcome = buildExpectedOutcome({
+          decision: arbitration.chosen,
+          drives,
+          targetLabel,
+          isOverride: arbitration.isOverride,
+          dissonanceActive: arbitration.dissonanceActive,
+          timestamp: this.state.time,
+        });
+      }
+    } else if (!chosenTargetId) {
+      tracker.committedTargetKey = null;
+    }
 
     // Log defense mechanism transitions cleanly
     if (
@@ -1691,46 +2283,84 @@ export class AutonomousSimulation {
       }
     }
 
-    // 3b. Deliberation & Hesitation state machine (Rational & Impulse within 12 pts -> 'hesitating')
-    const hesitationStep = stepHesitationState({
-      current: entity.hesitation,
-      rational: arbitration.rational,
-      impulse: arbitration.impulse,
-      scoreGap: arbitration.scoreGap,
-      drives,
-      selfAwareness: entity.selfAwareness,
-      inFlowState: entity.inFlowState,
-      dt,
-    });
+    // 3b. Deliberation & Hesitation state machine (inactive during stillness awakening/orienting)
+    const inStillnessStage =
+      entity.lifeStage === "awakening" || entity.lifeStage === "orienting";
+    const hesitationStep = inStillnessStage
+      ? {
+          hesitation: {
+            ...entity.hesitation,
+            active: false,
+            remaining: 0,
+          },
+          started: false,
+          resolved: false,
+        }
+      : stepHesitationState({
+          current: entity.hesitation,
+          rational: arbitration.rational,
+          impulse: arbitration.impulse,
+          scoreGap: arbitration.scoreGap,
+          drives,
+          selfAwareness: entity.selfAwareness,
+          inFlowState: entity.inFlowState,
+          dt,
+        });
     entity.hesitation = hesitationStep.hesitation;
     entity.arbitration.hesitating = entity.hesitation.active;
     entity.arbitration.cognitiveState = entity.hesitation.active
       ? "hesitating"
-      : arbitration.dissonanceActive
-        ? "self_deception"
-        : arbitration.isOverride
-          ? "impulse_override"
-          : arbitration.flowActive
-            ? "in_flow"
-            : "rational";
-    entity.arbitration.movementSpeedMultiplier = entity.hesitation.active
+      : entity.consolidating && !arbitration.isOverride
+        ? "consolidating"
+        : arbitration.dissonanceActive
+          ? "self_deception"
+          : arbitration.isOverride
+            ? "impulse_override"
+            : arbitration.flowActive
+              ? "in_flow"
+              : "rational";
+
+    const stageSpeedMult = inStillnessStage
+      ? 0
+      : entity.lifeStage === "tentative"
+        ? entity.isTentativePaused
+          ? 0
+          : TENTATIVE_SPEED_MULTIPLIER
+        : clamp(0.68 + entity.agencyLevel * 0.32, 0.68, 1.0);
+    const cogSpeedMult = entity.hesitation.active
       ? HESITATION_SPEED_MULTIPLIER
-      : 1.0;
-    entity.arbitration.thought = buildActiveThought({
-      cognitiveState: entity.arbitration.cognitiveState,
-      rational: arbitration.rational,
-      impulse: arbitration.impulse,
-      rationalization: arbitration.rationalization,
-      scoreGap: arbitration.scoreGap,
-      impulseCrashRisk: arbitration.impulseCrashRisk,
-      patternTensionActive: arbitration.patternTensionActive,
-      tensionNodeLabel: arbitration.tensionNodeLabel,
-      somaticSample: arbitration.somaticSample,
-      flowActive: arbitration.flowActive,
-      flowDomain: arbitration.flowDomain,
-      defenseMechanism: entity.defenseMechanism,
-      appliedHeuristicLesson: arbitration.appliedHeuristicLesson,
-    });
+      : arbitration.autopilotInterrupted
+        ? 0.55
+        : 1.0;
+    entity.arbitration.movementSpeedMultiplier =
+      inStillnessStage || (entity.lifeStage === "tentative" && entity.isTentativePaused)
+        ? 0
+        : Math.min(stageSpeedMult, stageSpeedMult * cogSpeedMult);
+
+    entity.arbitration.thought =
+      entity.lifeStage === "awakening"
+        ? AWAKENING_THOUGHT
+        : buildActiveThought({
+            cognitiveState: entity.arbitration.cognitiveState,
+            rational: arbitration.rational,
+            impulse: arbitration.impulse,
+            rationalization: arbitration.rationalization,
+            scoreGap: arbitration.scoreGap,
+            impulseCrashRisk: arbitration.impulseCrashRisk,
+            patternTensionActive: arbitration.patternTensionActive,
+            tensionNodeLabel: arbitration.tensionNodeLabel,
+            somaticSample: arbitration.somaticSample,
+            flowActive: arbitration.flowActive,
+            flowDomain: arbitration.flowDomain,
+            defenseMechanism: entity.defenseMechanism,
+            appliedHeuristicLesson: arbitration.appliedHeuristicLesson,
+            autopilotInterrupted: arbitration.autopilotInterrupted,
+            predictionError: entity.predictionError,
+            allostaticBurnout: entity.allostaticBurnout,
+            lifeStage: entity.lifeStage,
+            isTentativePaused: entity.isTentativePaused,
+            scannedUnknownNode: tracker.scannedUnknownNode,
+          });
     entity.cognitiveState = entity.arbitration.cognitiveState;
     entity.activeThought = entity.arbitration.thought;
 
@@ -1892,8 +2522,13 @@ export class AutonomousSimulation {
       arbitration.chosen.action === "wander" || speed < 24;
 
     // Curiosity drive (0..100): rises when idle and drops as the entity habituates to nearby nodes/peers
+    // During 'awakening' interoception, hold baseline steady; during 'orienting', gently awaken curiosity
     const nearPeer = entity.socialState.nearbyPeerCount > 0;
-    if (isPracticing) {
+    if (entity.lifeStage === "awakening") {
+      // Interoceptive stillness — baseline drives remain calm while registering internal state
+    } else if (entity.lifeStage === "orienting") {
+      drives.curiosity = clamp(drives.curiosity + 1.8 * dt, 0, 100);
+    } else if (isPracticing) {
       drives.curiosity = clamp(drives.curiosity - 7.0 * dt, 0, 100);
     } else if (isResting && drives.energy > 72 && drives.boredom > 48) {
       // Well-rested restlessness rekindles curiosity to explore outward
@@ -1909,14 +2544,23 @@ export class AutonomousSimulation {
     }
 
     // Boredom dynamics
-    if (isResting) {
+    if (inStillnessStage) {
+      // Stillness awakening/orienting is self-sensing & scanning, not comfort-zone idling
+    } else if (isResting) {
       entity.comfortDwellTime += dt;
       const dwellAccel = Math.min(entity.comfortDwellTime * 0.5, 6.0);
       const restedBoost = drives.energy > 60 ? (drives.energy - 60) * 0.2 : 0;
+      // Gently dampen restlessness while consolidating allostatic load or high-intensity memories
+      const consolidationCalmScale =
+        entity.consolidating &&
+        (entity.allostaticLoad > 20 || entity.allostaticBurnout)
+          ? 0.42
+          : 1.0;
       const boredomGain =
         (5.2 + dwellAccel + restedBoost) *
         tuning.boredomSensitivity *
-        spec.comfortRestlessnessScale;
+        spec.comfortRestlessnessScale *
+        consolidationCalmScale;
       drives.boredom = clamp(drives.boredom + boredomGain * dt, 0, 100);
 
       if (
@@ -1961,9 +2605,9 @@ export class AutonomousSimulation {
       );
     }
 
-    // Energy expenditure
+    // Energy expenditure (zero during stationary awakening/orienting stillness)
     const baseEnergyDrain =
-      arbitration.chosen.action === "rest"
+      inStillnessStage || arbitration.chosen.action === "rest"
         ? 0
         : isPracticing
           ? entity.inFlowState
@@ -2057,6 +2701,195 @@ export class AutonomousSimulation {
       drives.willpower < entity.baselineWillpower + 10
     ) {
       drives.willpower = clamp(drives.willpower + 2.2 * dt, 0, 100);
+    }
+
+    // 5a. Allostatic Load (0..100): slow-accumulating wear-and-tear whenever masking stress with dopamine instead of resting
+    const maskingStressWithDopamine =
+      !isResting &&
+      drives.stress >= 36 &&
+      (drives.dopamine >= 52 ||
+        drives.tolerance >= 24 ||
+        arbitration.chosen.action === "seek_reward" ||
+        arbitration.chosen.action === "consume_reward");
+    if (maskingStressWithDopamine) {
+      const loadGain =
+        (0.38 +
+          Math.max(0, drives.stress - 36) * 0.014 +
+          drives.tolerance * 0.008) *
+        dt;
+      entity.allostaticLoad = clamp(entity.allostaticLoad + loadGain, 0, 100);
+    } else if (
+      !entity.consolidating &&
+      drives.stress < 20 &&
+      drives.tolerance < 12 &&
+      !arbitration.isOverride
+    ) {
+      entity.allostaticLoad = clamp(entity.allostaticLoad - 0.25 * dt, 0, 100);
+    }
+
+    // 5a-ii. Rest Consolidation / Dreaming: resting at a Recharge Node with low movement
+    const calmAtRecharge =
+      inComfortZone &&
+      speed < 20 &&
+      !arbitration.isOverride &&
+      (arbitration.chosen.action === "rest" ||
+        arbitration.chosen.action === "seek_recharge");
+    if (calmAtRecharge) {
+      tracker.restSettleTime += dt;
+      if (tracker.restSettleTime >= 0.65) {
+        const justEnteredConsolidation = !entity.consolidating;
+        entity.consolidating = true;
+        if (!entity.hesitation.active) {
+          entity.cognitiveState = "consolidating";
+          entity.arbitration.cognitiveState = "consolidating";
+          entity.activeThought =
+            "Consolidating memories in quiet rest — clearing allostatic load and crystallizing lessons.";
+          entity.arbitration.thought = entity.activeThought;
+        }
+
+        // Gradually clear allostatic load during deep rest consolidation
+        entity.allostaticLoad = clamp(entity.allostaticLoad - 8.5 * dt, 0, 100);
+
+        // Dream consolidation cycle (~1.8s per crystallization pass)
+        const cycleDuration = 1.8;
+        tracker.consolidationAccum += dt;
+        const crystallizeTick = tracker.consolidationAccum >= cycleDuration;
+        if (crystallizeTick) {
+          tracker.consolidationAccum -= cycleDuration;
+        }
+        entity.consolidationProgress = clamp(
+          tracker.consolidationAccum / cycleDuration,
+          0,
+          1
+        );
+
+        const consRes = consolidateEmotionalMemories(
+          entity.emotionalMemory,
+          dt,
+          crystallizeTick
+        );
+        entity.emotionalMemory = consRes.memories;
+
+        if (consRes.prunedCount > 0 && consRes.crystallized.length === 0) {
+          entity.lastConsolidationSummary = `Pruned ${consRes.prunedCount} faint ${
+            consRes.prunedCount === 1 ? "memory" : "memories"
+          }`;
+        }
+
+        for (const vividMem of consRes.crystallized) {
+          const wisdom = consolidateMemoryIntoWisdom({
+            memory: vividMem,
+            heuristics: entity.learnedHeuristics,
+            coreBeliefs: entity.coreBeliefs,
+            selfAwareness: entity.selfAwareness,
+            drives,
+            skills: entity.skills,
+            timestamp: this.state.time,
+          });
+          entity.learnedHeuristics = wisdom.heuristics;
+          entity.coreBeliefs = wisdom.coreBeliefs;
+
+          const parts: string[] = [];
+          if (wisdom.learnedHeuristic) {
+            parts.push(`"${wisdom.learnedHeuristic.lesson}"`);
+          }
+          if (wisdom.newlyFormedBelief) {
+            parts.push(`belief "${wisdom.newlyFormedBelief.statement}"`);
+          } else if (wisdom.reinforcedBeliefStatement && !wisdom.learnedHeuristic) {
+            parts.push(`belief "${wisdom.reinforcedBeliefStatement}"`);
+          }
+          entity.lastConsolidationSummary =
+            parts.length > 0
+              ? `Crystallized ${parts.join(" + ")}`
+              : `Integrated ${vividMem.label ?? vividMem.triggerType}`;
+
+          this.addPulse(
+            "flow",
+            entity.position.x,
+            entity.position.y - 32,
+            "Dream Consolidated"
+          );
+          this.pushLog(
+            entity,
+            "learning",
+            `Rest consolidation: ${entity.lastConsolidationSummary}${
+              consRes.prunedCount > 0
+                ? ` (pruned ${consRes.prunedCount} faint traces)`
+                : ""
+            }.`
+          );
+          if (wisdom.newlyFormedBelief) {
+            this.pushLog(
+              entity,
+              "belief",
+              `Dream crystallized core belief: "${wisdom.newlyFormedBelief.statement}"`
+            );
+          }
+        }
+
+        if (
+          justEnteredConsolidation &&
+          this.state.time - tracker.lastConsolidationLogTime > 12
+        ) {
+          tracker.lastConsolidationLogTime = this.state.time;
+          this.addPulse(
+            "recharge",
+            entity.position.x,
+            entity.position.y - 26,
+            "Consolidating..."
+          );
+          this.pushLog(
+            entity,
+            "event",
+            `Entered rest consolidation mode — clearing allostatic load (${Math.round(
+              entity.allostaticLoad
+            )}%) and sorting episodic memories.`
+          );
+        }
+      }
+    } else {
+      tracker.restSettleTime = 0;
+      tracker.consolidationAccum = 0;
+      entity.consolidating = false;
+      entity.consolidationProgress = 0;
+    }
+
+    // Enforce allostatic willpower cap & sudden 'numb' burnout hysteresis
+    const willpowerCap = computeAllostaticWillpowerCap(entity.allostaticLoad);
+    drives.willpower = clamp(Math.min(drives.willpower, willpowerCap), 0, 100);
+
+    if (!entity.allostaticBurnout && entity.allostaticLoad >= 72) {
+      entity.allostaticBurnout = true;
+      entity.emotionalInertia = clamp(entity.emotionalInertia - 0.28, -1, 1);
+      drives.dopamine = clamp(drives.dopamine - 10, 6, 100);
+      this.addPulse(
+        "somatic",
+        entity.position.x,
+        entity.position.y - 34,
+        "Numb Burnout · High Load"
+      );
+      this.pushLog(
+        entity,
+        "event",
+        `Allostatic overload (${Math.round(
+          entity.allostaticLoad
+        )}%) triggered sudden 'numb' burnout — max willpower capped at ${willpowerCap}% until rest clears load.`
+      );
+    } else if (entity.allostaticBurnout && entity.allostaticLoad <= 38) {
+      entity.allostaticBurnout = false;
+      this.addPulse(
+        "recharge",
+        entity.position.x,
+        entity.position.y - 30,
+        "Allostatic Load Cleared"
+      );
+      this.pushLog(
+        entity,
+        "event",
+        `Rest consolidation cleared allostatic burnout (${Math.round(
+          entity.allostaticLoad
+        )}% load) — executive willpower ceiling restored.`
+      );
     }
 
     // 5b. Episodic & Spatial Emotional Memory + Vicarious Observation decay & somatic field reaction
@@ -2196,6 +3029,8 @@ export class AutonomousSimulation {
         drives,
         skills: entity.skills,
         timestamp: this.state.time,
+        surpriseBoost:
+          entity.surpriseTimer > 0 ? entity.predictionError / 100 : 0,
       });
       entity.learnedHeuristics = regretLearn.heuristics;
       for (const h of regretLearn.learned) {
@@ -2313,7 +3148,83 @@ export class AutonomousSimulation {
       defenseMechanism: entity.defenseMechanism,
       relationships: entity.relationships,
       previousEmotion: entity.emotion.primary,
+      predictionError: entity.surpriseTimer > 0 ? entity.predictionError : 0,
+      surpriseValence: entity.surpriseValence,
+      surpriseSummary: entity.surpriseSummary,
+      allostaticLoad: entity.allostaticLoad,
+      allostaticBurnout: entity.allostaticBurnout,
+      consolidating: entity.consolidating,
+      lifeStage: entity.lifeStage,
+      averageFamiliarity: entity.averageFamiliarity,
     });
+
+    // 7b. Hebbian Plasticity & Autonomous Synaptic Regeneration / Neurogenesis
+    const emotionValence =
+      entity.emotion.primary === "in_flow"
+        ? 0.9
+        : entity.emotion.primary === "happy"
+          ? 0.65
+          : entity.emotion.primary === "sad" || entity.emotion.primary === "anxious"
+            ? -0.65
+            : entity.emotion.primary === "numb"
+              ? -0.45
+              : entity.emotion.primary === "confused" || entity.emotion.primary === "torn"
+                ? -0.25
+                : 0;
+    const blendedValence = clamp(
+      emotionValence * 0.65 + entity.emotionalInertia * 0.35,
+      -1,
+      1
+    );
+    const mindsConflict =
+      arbitration.rational.action !== arbitration.impulse.action ||
+      arbitration.rational.targetNodeId !== arbitration.impulse.targetNodeId;
+    const successfulInhibition =
+      !arbitration.isOverride &&
+      mindsConflict &&
+      arbitration.impulse.score >= 38;
+    const acuteAversiveEvent =
+      entity.surpriseTimer > 3.6 && entity.surpriseValence < -0.2;
+
+    applyHebbianPlasticity(entity.neuralNetwork, {
+      dt,
+      predictionError: entity.surpriseTimer > 0 ? entity.predictionError : 0,
+      surpriseValence: entity.surpriseValence,
+      emotionalValence: blendedValence,
+      isOverride: arbitration.isOverride,
+      successfulInhibition,
+      inFlowState: entity.inFlowState,
+      isResting,
+      selfAwareness: entity.selfAwareness,
+      acuteAversiveEvent,
+    });
+
+    const regenRes = runStructuralRegeneration(entity.neuralNetwork, {
+      dt,
+      consolidating: entity.consolidating,
+      isResting,
+      inFlowState: entity.inFlowState,
+      stress: entity.drives.stress,
+      allostaticLoad: entity.allostaticLoad,
+      allostaticBurnout: entity.allostaticBurnout,
+      selfAwareness: entity.selfAwareness,
+      random: this.random,
+    });
+
+    if (
+      regenRes.sproutedSynapse &&
+      regenRes.eventSummary &&
+      this.state.time - tracker.lastNeurogenesisLogTime > 6.0
+    ) {
+      tracker.lastNeurogenesisLogTime = this.state.time;
+      this.pushLog(
+        entity,
+        "learning",
+        `Synaptogenesis: ${regenRes.eventSummary} (active synapses: ${entity.neuralNetwork.synapses.length}).`
+      );
+    }
+
+    entity.neuralTelemetry = summarizeNeuralTelemetry(entity.neuralNetwork);
 
     // 8. Update motion trail
     this.updateEntityTrail(entity, dt);
@@ -2437,6 +3348,18 @@ export class AutonomousSimulation {
         );
       }
 
+      // Predictive Coding: evaluate surprise against expectation recorded at chaotic contact
+      const tracker = this.getTracker(entity.id);
+      const chaoticExpected = tracker.chaoticExpectedMap[effect.sourceNodeId];
+      if (chaoticExpected) {
+        delete tracker.chaoticExpectedMap[effect.sourceNodeId];
+        this.evaluateArrivalPredictionError(
+          entity,
+          effect.sourceNodeId,
+          chaoticExpected
+        );
+      }
+
       // Metacognitive learning from masked-trap betrayal (requires selfAwareness >= threshold)
       const trapLearn = learnFromMaskedTrapBetrayal({
         heuristics: entity.learnedHeuristics,
@@ -2444,6 +3367,8 @@ export class AutonomousSimulation {
         severity: clamp(scaledStressSpike / 32, 0.55, 1),
         isFlaggedTrap: mem.flaggedAsTrap || mem.painfulContacts >= 2,
         timestamp: this.state.time,
+        surpriseBoost:
+          entity.surpriseTimer > 0 ? entity.predictionError / 100 : 0,
       });
       entity.learnedHeuristics = trapLearn.heuristics;
       if (trapLearn.learned && trapLearn.heuristic) {
@@ -2472,6 +3397,18 @@ export class AutonomousSimulation {
   }
 
   private updateEntityMovement(entity: Entity, dt: number): void {
+    // Awakening & Orienting stages remain completely stationary (speed = 0);
+    // Tentative pauses also hold completely still while glancing around.
+    if (
+      entity.lifeStage === "awakening" ||
+      entity.lifeStage === "orienting" ||
+      (entity.lifeStage === "tentative" && entity.isTentativePaused)
+    ) {
+      entity.velocity.x = 0;
+      entity.velocity.y = 0;
+      return;
+    }
+
     const { chosen, isOverride } = entity.arbitration;
     const drives = entity.drives;
 
@@ -2493,8 +3430,8 @@ export class AutonomousSimulation {
       };
       const dist = Math.hypot(toTarget.x, toTarget.y);
 
-      if (chosen.action === "rest" && dist < 14) {
-        desiredVel = { x: toTarget.x * 0.8, y: toTarget.y * 0.8 };
+      if (chosen.action === "rest" && dist < 24) {
+        desiredVel = { x: toTarget.x * 0.55, y: toTarget.y * 0.55 };
       } else if (chosen.action === "practice_domain" && dist < 24) {
         // Gentle expressive orbit around the Domain Node while practicing
         const orbitSpeed = entity.inFlowState ? 2.1 : 1.5;
@@ -2621,7 +3558,12 @@ export class AutonomousSimulation {
       }
     }
 
-    // Hesitation micro-state: slow down and oscillate briefly between Rational and Impulse pulls
+    // Apply developmental / cognitive movementSpeedMultiplier (e.g. 0.35x in tentative, gradual unlock in autonomous)
+    const speedMult = clamp(entity.arbitration.movementSpeedMultiplier, 0, 1);
+    desiredVel.x *= speedMult;
+    desiredVel.y *= speedMult;
+
+    // Hesitation micro-state: oscillate briefly between Rational and Impulse pulls (speed already scaled)
     if (entity.hesitation.active) {
       const ratTarget = entity.arbitration.rational.targetPosition;
       const impTarget = entity.arbitration.impulse.targetPosition;
@@ -2646,9 +3588,8 @@ export class AutonomousSimulation {
         }
       }
 
-      const slowScale = entity.arbitration.movementSpeedMultiplier;
-      desiredVel.x = desiredVel.x * slowScale + oscAxis.x * osc * 30;
-      desiredVel.y = desiredVel.y * slowScale + oscAxis.y * osc * 30;
+      desiredVel.x += oscAxis.x * osc * 30 * Math.max(0.35, speedMult);
+      desiredVel.y += oscAxis.y * osc * 30 * Math.max(0.35, speedMult);
     }
 
     const steerAlpha = clamp(dt * 5.2, 0, 1);
@@ -2722,8 +3663,38 @@ export class AutonomousSimulation {
   }
 
   private applyNodeInteractions(entity: Entity, dt: number): void {
+    if (entity.lifeStage === "awakening" || entity.lifeStage === "orienting") {
+      return;
+    }
+
     const drives = entity.drives;
     const tracker = this.getTracker(entity.id);
+
+    const recordInteractionDiscovery = (node: WorldNode, amount: number) => {
+      const famRes = recordDirectInteractionFamiliarity(
+        entity.familiarityMap,
+        node.id,
+        amount
+      );
+      entity.averageFamiliarity = computeAverageFamiliarity(
+        entity.familiarityMap,
+        this.state.nodes
+      );
+      if (famRes.newlyRecognized) {
+        tracker.decisionSampleCooldown = 0;
+        this.addPulse(
+          node.type,
+          node.position.x,
+          node.position.y - node.radius - 10,
+          `Discovered: ${node.label}`
+        );
+        this.pushLog(
+          entity,
+          "learning",
+          `Direct contact revealed ${node.label} — functional appraisal and foresight unlocked.`
+        );
+      }
+    };
 
     for (const node of this.state.nodes) {
       const d = distance(entity.position, node.position);
@@ -2731,13 +3702,18 @@ export class AutonomousSimulation {
       if (node.type === "recharge") {
         if (d <= node.radius + entity.radius + 4) {
           const mem = this.getOrCreateMemory(entity, node);
+          const isFirstContact = mem.interactions === 0;
           if (
             this.state.time - mem.lastContactAt > 3.5 ||
-            mem.interactions === 0
+            isFirstContact
           ) {
             mem.interactions += 1;
           }
           mem.lastContactAt = this.state.time;
+          recordInteractionDiscovery(
+            node,
+            (isFirstContact ? 0.36 : 0) + 0.24 * dt
+          );
 
           drives.energy = clamp(drives.energy + 16.5 * dt, 0, 100);
           drives.stress = clamp(drives.stress - 11.5 * dt, 0, 100);
@@ -2747,13 +3723,20 @@ export class AutonomousSimulation {
             1
           );
           drives.willpower = clamp(
-            drives.willpower + 11.0 * boredomRecoveryFactor * dt,
+            Math.min(
+              drives.willpower + 11.0 * boredomRecoveryFactor * dt,
+              computeAllostaticWillpowerCap(entity.allostaticLoad)
+            ),
             0,
             100
           );
           drives.tolerance = clamp(drives.tolerance - 4.8 * dt, 0, 100);
           if (drives.dopamine < 44) {
             drives.dopamine = clamp(drives.dopamine + 4.0 * dt, 0, 44);
+          }
+
+          if (entity.expectedOutcome?.targetNodeId === node.id) {
+            this.evaluateArrivalPredictionError(entity, node.id);
           }
 
           if (this.state.time - tracker.lastPulseTime > 2.6) {
@@ -2771,8 +3754,10 @@ export class AutonomousSimulation {
           const mem = this.getOrCreateMemory(entity, node);
           mem.interactions += 1;
           mem.lastContactAt = this.state.time;
+          recordInteractionDiscovery(node, 0.48);
 
           const efficiency = entity.arbitration.dopamineEfficiency;
+          const preContactStress = drives.stress;
           const baseSpike = 38;
           const actualDopamineGain = baseSpike * efficiency;
 
@@ -2790,12 +3775,30 @@ export class AutonomousSimulation {
           drives.energy = clamp(drives.energy - 5.5, 0, 100);
           drives.willpower = clamp(drives.willpower - 7.0, 0, 100);
 
+          // Allostatic Load: masking elevated stress with cheap dopamine instead of resting adds wear-and-tear
+          if (preContactStress >= 28) {
+            const maskingLoad =
+              3.2 +
+              (preContactStress / 100) * 3.8 +
+              (1 - efficiency) * 2.5;
+            entity.allostaticLoad = clamp(
+              entity.allostaticLoad + maskingLoad,
+              0,
+              100
+            );
+          }
+
           entity.timeSinceLastReward = 0;
           entity.comfortDwellTime = 0;
           entity.rewardHitsCount += 1;
 
           node.cooldown = 2.0;
           node.intensity = 0.35;
+
+          // Predictive Coding: compare actual dopamine & stress impact against expectedOutcome
+          if (entity.expectedOutcome?.targetNodeId === node.id) {
+            this.evaluateArrivalPredictionError(entity, node.id);
+          }
 
           const effPct = Math.round(efficiency * 100);
           this.addPulse(
@@ -2850,10 +3853,36 @@ export class AutonomousSimulation {
           const mem = this.getOrCreateMemory(entity, node);
           mem.interactions += 1;
           mem.lastContactAt = this.state.time;
+          recordInteractionDiscovery(node, 0.46);
 
+          const preChaoticStress = drives.stress;
           drives.boredom = clamp(drives.boredom - 16, 0, 100);
           drives.stress = clamp(drives.stress - 3.5, 0, 100);
           drives.dopamine = clamp(drives.dopamine + 5.5, 0, 100);
+
+          // Masking stress with familiar chaotic allure also compounds allostatic load
+          if (preChaoticStress >= 30) {
+            entity.allostaticLoad = clamp(
+              entity.allostaticLoad + 2.5 + (preChaoticStress / 100) * 3.0,
+              0,
+              100
+            );
+          }
+
+          // Preserve expectation so the delayed masked-trap betrayal triggers true predictive-coding surprise
+          if (entity.expectedOutcome?.targetNodeId === node.id) {
+            tracker.chaoticExpectedMap[node.id] = { ...entity.expectedOutcome };
+            this.evaluateArrivalPredictionError(entity, node.id);
+          } else {
+            tracker.chaoticExpectedMap[node.id] = buildExpectedOutcome({
+              decision: entity.arbitration.chosen,
+              drives,
+              targetLabel: node.label,
+              isOverride: entity.arbitration.isOverride,
+              dissonanceActive: entity.arbitration.dissonanceActive,
+              timestamp: this.state.time,
+            });
+          }
 
           entity.comfortDwellTime = 0;
           entity.chaoticContactsCount += 1;
@@ -2922,10 +3951,35 @@ export class AutonomousSimulation {
     const drives = entity.drives;
     const tracker = this.getTracker(entity.id);
     const mem = this.getOrCreateMemory(entity, node);
-    if (this.state.time - mem.lastContactAt > 3.5 || mem.interactions === 0) {
+    const isFirstContact = mem.interactions === 0;
+    if (this.state.time - mem.lastContactAt > 3.5 || isFirstContact) {
       mem.interactions += 1;
     }
     mem.lastContactAt = this.state.time;
+
+    const domainFamRes = recordDirectInteractionFamiliarity(
+      entity.familiarityMap,
+      node.id,
+      (isFirstContact ? 0.36 : 0) + 0.24 * dt
+    );
+    entity.averageFamiliarity = computeAverageFamiliarity(
+      entity.familiarityMap,
+      this.state.nodes
+    );
+    if (domainFamRes.newlyRecognized) {
+      tracker.decisionSampleCooldown = 0;
+      this.addPulse(
+        node.type,
+        node.position.x,
+        node.position.y - node.radius - 10,
+        `Discovered: ${node.label}`
+      );
+      this.pushLog(
+        entity,
+        "learning",
+        `Direct contact revealed ${node.label} — functional appraisal and foresight unlocked.`
+      );
+    }
 
     const prevSkill = entity.skills[domain];
     const affinity = entity.affinities[domain];
@@ -2995,7 +4049,14 @@ export class AutonomousSimulation {
         drives.dopamine = clamp(drives.dopamine + 12.0 * dt, 0, 88);
       }
       drives.stress = clamp(drives.stress - 8.5 * dt, 0, 100);
-      drives.willpower = clamp(drives.willpower + 3.8 * dt, 0, 100);
+      drives.willpower = clamp(
+        Math.min(
+          drives.willpower + 3.8 * dt,
+          computeAllostaticWillpowerCap(entity.allostaticLoad)
+        ),
+        0,
+        100
+      );
       // Flow deepens clarity, eases regret, and builds positive emotional inertia
       entity.selfAwareness = clamp(entity.selfAwareness + 0.85 * dt, 0, 100);
       entity.regret = clamp(entity.regret - 4.8 * dt, 0, 100);
@@ -3099,6 +4160,14 @@ export class AutonomousSimulation {
       }
     }
 
+    // Predictive Coding: evaluate domain arrival surprise once engaged at the domain node
+    if (
+      entity.expectedOutcome?.targetNodeId === node.id &&
+      this.state.time - entity.expectedOutcome.committedAt >= 0.35
+    ) {
+      this.evaluateArrivalPredictionError(entity, node.id);
+    }
+
     // Update dominant passion & check Core Passion crystallization (>= 60)
     entity.dominantPassion = getDominantPassion(entity.skills, 20);
     const prevCore = entity.corePassion;
@@ -3148,6 +4217,186 @@ export class AutonomousSimulation {
           `Core belief formed: "${passionBeliefRes.newlyFormedBelief.statement}"`
         );
       }
+    }
+  }
+
+  private buildNeuralSensoryInput(entity: Entity): NeuralSensoryInput {
+    const drives = entity.drives;
+    let maxCue = 0;
+    let maxAllure = 0;
+    let maxNovelty = 0;
+
+    // During initial 'awakening', only interoceptive internal sensing (energy, stress) is active
+    if (entity.lifeStage !== "awakening") {
+      for (const node of this.state.nodes) {
+        const d = distance(entity.position, node.position);
+        const fam = getNodeFamiliarity(entity.familiarityMap, node.id);
+        const recognized = fam >= FAMILIARITY_RECOGNITION_THRESHOLD;
+
+        if (!recognized) {
+          // Unfamiliar nodes are perceived purely as raw external stimulus intensity/proximity
+          const prox = clamp(1 - d / 480, 0, 1);
+          const rawNovelty = prox * (0.45 + 0.35 * node.intensity);
+          if (rawNovelty > maxNovelty) maxNovelty = rawNovelty;
+          continue;
+        }
+
+        const famScale = clamp(0.5 + fam * 0.5, 0.5, 1);
+        if (node.type === "reward") {
+          const cueRange = Math.max(node.influenceRadius * 1.6, 190);
+          if (d < cueRange) {
+            maxCue = Math.max(
+              maxCue,
+              (1 - d / cueRange) * (0.65 + 0.35 * node.intensity) * famScale
+            );
+          }
+        } else if (node.type === "chaotic") {
+          const allureRange = Math.max(node.influenceRadius * 2.1, 250);
+          if (d < allureRange) {
+            maxAllure = Math.max(
+              maxAllure,
+              (1 - d / allureRange) * node.perceivedComfort * famScale
+            );
+          }
+        } else if (isPassionDomain(node.type)) {
+          const hab = entity.habituation[node.id] ?? 0;
+          const prox = clamp(1 - d / 540, 0.2, 1);
+          const skill = entity.skills[node.type];
+          const novelty = clamp(
+            (1 - hab * 0.75) * prox * (skill >= 35 ? 1.15 : 1) * famScale,
+            0,
+            1
+          );
+          if (novelty > maxNovelty) maxNovelty = novelty;
+        }
+      }
+    }
+
+    const avgRuleConfidence =
+      entity.learnedHeuristics.length > 0
+        ? clamp(
+            entity.learnedHeuristics.reduce((acc, h) => acc + h.confidence, 0) /
+              Math.min(3, entity.learnedHeuristics.length),
+            0,
+            1
+          )
+        : 0;
+
+    const socialSignal =
+      entity.lifeStage !== "awakening" && entity.socialState.nearbyPeerCount > 0
+        ? clamp(
+            entity.socialState.activeReaction === "crowded" ||
+              entity.socialState.activeReaction === "contagion"
+              ? 0.85
+              : 0.45,
+            0,
+            1
+          )
+        : 0;
+
+    return {
+      energyLow: clamp((100 - drives.energy) / 100, 0, 1),
+      stressRaw: clamp(drives.stress / 100, 0, 1),
+      dopamineCue:
+        entity.lifeStage === "awakening"
+          ? 0
+          : clamp(maxCue + (drives.tolerance / 100) * 0.35, 0, 1),
+      chaoticAllure: clamp(maxAllure, 0, 1),
+      domainNovelty:
+        entity.lifeStage === "awakening"
+          ? 0
+          : clamp(maxNovelty * 0.65 + (drives.curiosity / 100) * 0.45, 0, 1),
+      somaticUnease: clamp(entity.arbitration.somaticUnease, 0, 1),
+      somaticWarmth: clamp(entity.arbitration.somaticWarmth, 0, 1),
+      socialSignal,
+      foresightRisk: clamp(entity.arbitration.impulseCrashRisk, 0, 1),
+      selfAwareness: clamp(entity.selfAwareness / 100, 0, 1),
+      learnedRuleSupport: avgRuleConfidence,
+      predictionError:
+        entity.surpriseTimer > 0 ? clamp(entity.predictionError / 100, 0, 1) : 0,
+      frustration: entity.frustrated ? 0.85 : 0,
+      flowEngagement: entity.inFlowState ? 0.92 : 0,
+      allostaticLoad: clamp(entity.allostaticLoad / 100, 0, 1),
+    };
+  }
+
+  private evaluateArrivalPredictionError(
+    entity: Entity,
+    targetNodeId: string,
+    overrideExpected?: ExpectedOutcome
+  ): void {
+    const expected =
+      overrideExpected ??
+      (entity.expectedOutcome?.targetNodeId === targetNodeId
+        ? entity.expectedOutcome
+        : null);
+    if (!expected) return;
+
+    if (!overrideExpected) {
+      entity.expectedOutcome = null;
+    }
+
+    const evalRes = computePredictionError({
+      expected,
+      actualDopamine: entity.drives.dopamine,
+      actualStress: entity.drives.stress,
+    });
+
+    entity.predictionError = evalRes.predictionError;
+    entity.surpriseValence = evalRes.surpriseValence;
+    entity.surpriseSummary = evalRes.summary;
+    entity.surpriseTimer = evalRes.highSurprise ? 4.4 : 1.6;
+
+    if (!evalRes.highSurprise) return;
+
+    // High surprise immediately interrupts autopilot: damp momentum, wake awareness, reset hesitation gate
+    entity.velocity.x *= 0.3;
+    entity.velocity.y *= 0.3;
+    entity.selfAwareness = clamp(entity.selfAwareness + 2.6, 0, 100);
+    entity.hesitation.cooldown = 0;
+
+    // Accelerate heuristic learning from the expectation violation
+    const learnRes = learnFromPredictionError({
+      heuristics: entity.learnedHeuristics,
+      selfAwareness: entity.selfAwareness,
+      action: expected.action,
+      predictionError: evalRes.predictionError,
+      surpriseValence: evalRes.surpriseValence,
+      drives: entity.drives,
+      skills: entity.skills,
+      timestamp: this.state.time,
+    });
+    entity.learnedHeuristics = learnRes.heuristics;
+
+    const tracker = this.getTracker(entity.id);
+    if (this.state.time - tracker.lastSurpriseLogTime > 2.2) {
+      tracker.lastSurpriseLogTime = this.state.time;
+      this.addPulse(
+        evalRes.surpriseValence > 0.2 ? "flow" : "hesitate",
+        entity.position.x,
+        entity.position.y - 36,
+        `Surprise ${evalRes.predictionError}%`
+      );
+      this.pushLog(
+        entity,
+        "learning",
+        `Prediction error (${evalRes.predictionError}%): ${evalRes.summary} — autopilot interrupted.`
+      );
+    }
+
+    if (learnRes.learned && learnRes.heuristic) {
+      const h = learnRes.heuristic;
+      this.pushLog(
+        entity,
+        "learning",
+        learnRes.isNew
+          ? `Surprise-accelerated rule: "${h.lesson}" (${Math.round(
+              h.confidence * 100
+            )}% conf).`
+          : `Surprise reinforced rule (×${h.reinforcedCount}): "${h.lesson}" (${Math.round(
+              h.confidence * 100
+            )}% conf).`
+      );
     }
   }
 

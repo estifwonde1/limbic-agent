@@ -1,13 +1,35 @@
 import type {
   EmotionalMemory,
+  FamiliarityMap,
+  LifeStage,
   MemoryTriggerType,
+  PerceivedNode,
   SomaticFieldSample,
   Vec2,
+  WorldNode,
 } from "./types";
 
 export const MAX_EMOTIONAL_MEMORIES = 14;
 export const MEMORY_MERGE_RADIUS = 64;
 export const MEMORY_PRUNE_INTENSITY = 0.04;
+/** Memories below this intensity are accelerated toward pruning during Rest Consolidation */
+export const CONSOLIDATION_LOW_INTENSITY_THRESHOLD = 0.38;
+/** Memories below this threshold are pruned cleanly during Rest Consolidation */
+export const CONSOLIDATION_PRUNE_THRESHOLD = 0.22;
+/** High-intensity memories above this threshold crystallize into heuristics & beliefs while dreaming */
+export const CONSOLIDATION_HIGH_INTENSITY_THRESHOLD = 0.6;
+
+/** Familiarity threshold [0..1] below which a node is perceived purely as 'unknown_stimulus' */
+export const FAMILIARITY_RECOGNITION_THRESHOLD = 0.32;
+/** Max familiarity gained purely from distant gaze scanning during orienting */
+export const ORIENT_SCAN_FAMILIARITY_CAP = 0.16;
+/** Max familiarity gained purely from passive proximity observation (direct interaction reaches 1.0) */
+export const PROXIMITY_OBSERVE_FAMILIARITY_CAP = 0.68;
+/** Spatial sector grid dimensions for tracking environmental exploration coverage */
+export const FAMILIARITY_SECTOR_COLS = 6;
+export const FAMILIARITY_SECTOR_ROWS = 4;
+/** Base proximity observation range (px) for learning node familiarity without direct contact */
+export const PROXIMITY_OBSERVATION_RADIUS = 135;
 
 interface MemoryProfile {
   defaultValence: number;
@@ -155,6 +177,7 @@ export function recordEmotionalMemory(
       radius: Math.max(existing.radius, incoming.radius),
       decay: Math.min(existing.decay, incoming.decay),
       label: shouldUpgradeTrigger ? (incoming.label ?? existing.label) : existing.label,
+      consolidated: incoming.intensity >= 0.7 ? false : existing.consolidated,
     };
     return next;
   }
@@ -199,6 +222,94 @@ export function decayEmotionalMemories(
     }
   }
   return surviving;
+}
+
+export interface MemoryConsolidationResult {
+  memories: EmotionalMemory[];
+  prunedCount: number;
+  crystallized: EmotionalMemory[];
+  remainingHighIntensity: number;
+}
+
+/**
+ * Rest Consolidation / Dreaming pass over episodic emotional memories:
+ * - Accelerates fading & prunes low-intensity noisy traces (< CONSOLIDATION_PRUNE_THRESHOLD).
+ * - When `crystallizeTick` fires, selects the strongest unconsolidated high-intensity memory,
+ *   marks it consolidated, and gently softens its acute charge (emotional depotentiation)
+ *   so its wisdom can crystallize into learnedHeuristics and coreBeliefs.
+ */
+export function consolidateEmotionalMemories(
+  memories: EmotionalMemory[],
+  dt: number,
+  crystallizeTick: boolean
+): MemoryConsolidationResult {
+  if (memories.length === 0) {
+    return {
+      memories,
+      prunedCount: 0,
+      crystallized: [],
+      remainingHighIntensity: 0,
+    };
+  }
+
+  let prunedCount = 0;
+  const working: EmotionalMemory[] = [];
+
+  for (const mem of memories) {
+    const isLow = mem.intensity < CONSOLIDATION_LOW_INTENSITY_THRESHOLD;
+    const extraFade = isLow ? 0.16 * dt : 0.012 * dt;
+    const nextIntensity = mem.intensity - extraFade;
+    if (nextIntensity <= CONSOLIDATION_PRUNE_THRESHOLD && isLow) {
+      prunedCount += 1;
+      continue;
+    }
+    working.push({
+      ...mem,
+      intensity: clamp(nextIntensity, MEMORY_PRUNE_INTENSITY, 1),
+    });
+  }
+
+  const crystallized: EmotionalMemory[] = [];
+  if (crystallizeTick) {
+    let bestIdx = -1;
+    let bestScore = -1;
+    for (let i = 0; i < working.length; i++) {
+      const m = working[i];
+      if (m.consolidated || m.intensity < CONSOLIDATION_HIGH_INTENSITY_THRESHOLD) {
+        continue;
+      }
+      const score = m.intensity * Math.abs(m.valence);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      const target = working[bestIdx];
+      crystallized.push({ ...target });
+      // REM-style emotional depotentiation: retain anchor/caution while softening acute sting
+      working[bestIdx] = {
+        ...target,
+        consolidated: true,
+        intensity: clamp(target.intensity * 0.8, 0.44, 0.78),
+      };
+    }
+  }
+
+  let remainingHighIntensity = 0;
+  for (const m of working) {
+    if (!m.consolidated && m.intensity >= CONSOLIDATION_HIGH_INTENSITY_THRESHOLD) {
+      remainingHighIntensity += 1;
+    }
+  }
+
+  return {
+    memories: working,
+    prunedCount,
+    crystallized,
+    remainingHighIntensity,
+  };
 }
 
 /**
@@ -328,4 +439,298 @@ export function summarizeEmotionalMemories(memories: EmotionalMemory[]): {
     trapMarkerCount,
     flowAnchorCount,
   };
+}
+
+// ============================================================================
+// Earned Familiarity & Unknown Stimulus Perception
+// ============================================================================
+
+export function createEmptyFamiliarityMap(): FamiliarityMap {
+  return {
+    nodes: {},
+    sectors: {},
+  };
+}
+
+export function cloneFamiliarityMap(map: FamiliarityMap): FamiliarityMap {
+  return {
+    nodes: { ...map.nodes },
+    sectors: { ...map.sectors },
+  };
+}
+
+export function getSectorKey(
+  pos: Vec2,
+  worldWidth: number,
+  worldHeight: number
+): string {
+  const safeW = Math.max(1, worldWidth);
+  const safeH = Math.max(1, worldHeight);
+  const col = clamp(
+    Math.floor((pos.x / safeW) * FAMILIARITY_SECTOR_COLS),
+    0,
+    FAMILIARITY_SECTOR_COLS - 1
+  );
+  const row = clamp(
+    Math.floor((pos.y / safeH) * FAMILIARITY_SECTOR_ROWS),
+    0,
+    FAMILIARITY_SECTOR_ROWS - 1
+  );
+  return `${col}:${row}`;
+}
+
+export function getNodeFamiliarity(
+  familiarityMap: FamiliarityMap | undefined,
+  nodeId: string
+): number {
+  if (!familiarityMap) return 1;
+  return clamp(familiarityMap.nodes[nodeId] ?? 0, 0, 1);
+}
+
+export function isNodeRecognized(
+  familiarityMap: FamiliarityMap | undefined,
+  nodeId: string
+): boolean {
+  return getNodeFamiliarity(familiarityMap, nodeId) >= FAMILIARITY_RECOGNITION_THRESHOLD;
+}
+
+function normalizeAngleDiff(a: number, b: number): number {
+  let diff = a - b;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return Math.abs(diff);
+}
+
+/**
+ * Projects a world node through the entity's earned familiarity filter.
+ * Below `FAMILIARITY_RECOGNITION_THRESHOLD`, the node is perceived purely as
+ * `'unknown_stimulus'` (raw intensity/proximity only — no functional identity).
+ */
+export function perceiveNode(
+  node: WorldNode,
+  entityPos: Vec2,
+  entityHeading: number,
+  familiarityMap: FamiliarityMap
+): PerceivedNode {
+  const dx = node.position.x - entityPos.x;
+  const dy = node.position.y - entityPos.y;
+  const dist = Math.hypot(dx, dy);
+  const familiarity = getNodeFamiliarity(familiarityMap, node.id);
+
+  const angleToNode = Math.atan2(dy, dx);
+  const angleDiff = normalizeAngleDiff(angleToNode, entityHeading);
+  const gazeAlign = clamp(1 - angleDiff / Math.PI, 0, 1);
+  const prox = clamp(1 - dist / 460, 0.05, 1);
+  const rawIntensity = clamp(
+    (prox * 0.72 + gazeAlign * 0.28) * (0.55 + 0.45 * node.intensity),
+    0,
+    1
+  );
+
+  const recognized = familiarity >= FAMILIARITY_RECOGNITION_THRESHOLD;
+  return {
+    node,
+    perceivedKind: recognized ? node.type : "unknown_stimulus",
+    familiarity,
+    rawIntensity,
+    distance: dist,
+    perceivedLabel: recognized ? node.label : "Unknown Stimulus",
+  };
+}
+
+export interface ProximityFamiliarityResult {
+  familiarityMap: FamiliarityMap;
+  newlyRecognizedNodeIds: string[];
+  scannedUnknownNode: WorldNode | null;
+}
+
+/**
+ * Updates per-node and per-sector earned familiarity through gaze scanning and proximity observation.
+ * - During 'awakening': internal self-sensing only (zero external familiarity gain).
+ * - During 'orienting': slow gaze sweep detects distant unknown stimuli up to ORIENT_SCAN_FAMILIARITY_CAP.
+ * - During 'tentative' & 'autonomous': proximity observation builds familiarity toward functional recognition.
+ */
+export function updateProximityFamiliarity(params: {
+  familiarityMap: FamiliarityMap;
+  entityPos: Vec2;
+  entityHeading: number;
+  nodes: WorldNode[];
+  worldWidth: number;
+  worldHeight: number;
+  lifeStage: LifeStage;
+  dt: number;
+}): ProximityFamiliarityResult {
+  const {
+    familiarityMap,
+    entityPos,
+    entityHeading,
+    nodes,
+    worldWidth,
+    worldHeight,
+    lifeStage,
+    dt,
+  } = params;
+
+  if (lifeStage === "awakening") {
+    return {
+      familiarityMap,
+      newlyRecognizedNodeIds: [],
+      scannedUnknownNode: null,
+    };
+  }
+
+  const newlyRecognizedNodeIds: string[] = [];
+  let scannedUnknownNode: WorldNode | null = null;
+  let bestScanAlignment = 0;
+
+  // 1. Update spatial sector familiarity
+  const currentSector = getSectorKey(entityPos, worldWidth, worldHeight);
+  const prevSectorFam = familiarityMap.sectors[currentSector] ?? 0;
+
+  if (lifeStage === "orienting") {
+    const nextSectorFam = Math.max(
+      prevSectorFam,
+      Math.min(0.15, prevSectorFam + 0.025 * dt)
+    );
+    familiarityMap.sectors[currentSector] = nextSectorFam;
+  } else {
+    familiarityMap.sectors[currentSector] = clamp(
+      prevSectorFam + 0.11 * dt,
+      0,
+      1
+    );
+    // Also gently familiarize the sector directly ahead in the entity's gaze
+    const aheadPos: Vec2 = {
+      x: clamp(entityPos.x + Math.cos(entityHeading) * 110, 0, worldWidth - 1),
+      y: clamp(entityPos.y + Math.sin(entityHeading) * 110, 0, worldHeight - 1),
+    };
+    const aheadSector = getSectorKey(aheadPos, worldWidth, worldHeight);
+    if (aheadSector !== currentSector) {
+      const prevAhead = familiarityMap.sectors[aheadSector] ?? 0;
+      if (prevAhead < 0.55) {
+        familiarityMap.sectors[aheadSector] = Math.min(
+          0.55,
+          prevAhead + 0.03 * dt
+        );
+      }
+    }
+  }
+
+  // 2. Update node familiarity via gaze scan (distant) & proximity observation (close)
+  for (const node of nodes) {
+    const dx = node.position.x - entityPos.x;
+    const dy = node.position.y - entityPos.y;
+    const dist = Math.hypot(dx, dy);
+    const angleToNode = Math.atan2(dy, dx);
+    const angleDiff = normalizeAngleDiff(angleToNode, entityHeading);
+    const inGazeCone = angleDiff <= 0.55;
+    const gazeAlign = inGazeCone ? clamp(1 - angleDiff / 0.55, 0.15, 1) : 0;
+
+    const prevFam = familiarityMap.nodes[node.id] ?? 0;
+    let nextFam = prevFam;
+
+    if (lifeStage === "orienting") {
+      // Stationary gaze scan: registers presence of distant unknown stimuli without revealing function
+      if (dist <= 470 && inGazeCone) {
+        const distScale = clamp(1 - dist / 520, 0.2, 1);
+        const scanScore = gazeAlign * distScale;
+        if (scanScore > bestScanAlignment) {
+          bestScanAlignment = scanScore;
+          scannedUnknownNode = node;
+        }
+        if (prevFam < ORIENT_SCAN_FAMILIARITY_CAP) {
+          nextFam = Math.min(
+            ORIENT_SCAN_FAMILIARITY_CAP,
+            prevFam + 0.06 * gazeAlign * distScale * dt
+          );
+        }
+      }
+    } else {
+      const obsRange = Math.max(
+        node.influenceRadius * 1.18,
+        PROXIMITY_OBSERVATION_RADIUS
+      );
+      if (dist <= obsRange) {
+        const prox = clamp(1 - dist / obsRange, 0.18, 1);
+        const gazeBoost = 1 + gazeAlign * 0.45;
+        const gain = 0.135 * prox * gazeBoost * dt;
+        if (prevFam < PROXIMITY_OBSERVE_FAMILIARITY_CAP) {
+          nextFam = Math.min(PROXIMITY_OBSERVE_FAMILIARITY_CAP, prevFam + gain);
+        }
+      } else if (dist <= 380 && inGazeCone && prevFam < ORIENT_SCAN_FAMILIARITY_CAP) {
+        const distScale = clamp(1 - dist / 420, 0.15, 1);
+        nextFam = Math.min(
+          ORIENT_SCAN_FAMILIARITY_CAP,
+          prevFam + 0.045 * gazeAlign * distScale * dt
+        );
+      }
+    }
+
+    if (nextFam !== prevFam) {
+      familiarityMap.nodes[node.id] = clamp(nextFam, 0, 1);
+      if (
+        prevFam < FAMILIARITY_RECOGNITION_THRESHOLD &&
+        nextFam >= FAMILIARITY_RECOGNITION_THRESHOLD
+      ) {
+        newlyRecognizedNodeIds.push(node.id);
+      }
+    }
+  }
+
+  return {
+    familiarityMap,
+    newlyRecognizedNodeIds,
+    scannedUnknownNode,
+  };
+}
+
+/**
+ * Increases familiarity for a node through direct physical interaction,
+ * unlocking true functional appraisal and foresight.
+ */
+export function recordDirectInteractionFamiliarity(
+  familiarityMap: FamiliarityMap,
+  nodeId: string,
+  amount: number
+): {
+  familiarity: number;
+  newlyRecognized: boolean;
+} {
+  const prev = familiarityMap.nodes[nodeId] ?? 0;
+  const next = clamp(prev + Math.max(0, amount), 0, 1);
+  familiarityMap.nodes[nodeId] = next;
+  return {
+    familiarity: next,
+    newlyRecognized:
+      prev < FAMILIARITY_RECOGNITION_THRESHOLD &&
+      next >= FAMILIARITY_RECOGNITION_THRESHOLD,
+  };
+}
+
+/**
+ * Computes average environmental familiarity [0..1] combining per-node familiarity
+ * and spatial sector coverage.
+ */
+export function computeAverageFamiliarity(
+  familiarityMap: FamiliarityMap,
+  nodes: WorldNode[]
+): number {
+  const totalSectors = FAMILIARITY_SECTOR_COLS * FAMILIARITY_SECTOR_ROWS;
+  let sectorSum = 0;
+  for (const val of Object.values(familiarityMap.sectors)) {
+    sectorSum += clamp(val, 0, 1);
+  }
+  const avgSector = totalSectors > 0 ? sectorSum / totalSectors : 0;
+
+  if (nodes.length === 0) {
+    return clamp(avgSector, 0, 1);
+  }
+
+  let nodeSum = 0;
+  for (const node of nodes) {
+    nodeSum += clamp(familiarityMap.nodes[node.id] ?? 0, 0, 1);
+  }
+  const avgNode = nodeSum / nodes.length;
+
+  return clamp(avgNode * 0.65 + avgSector * 0.35, 0, 1);
 }

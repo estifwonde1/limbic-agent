@@ -1,3 +1,9 @@
+import type {
+  NeuralIntentReadout,
+  NeuralNetworkState,
+  NeuralTelemetry,
+} from "./neural/types";
+
 export interface Vec2 {
   x: number;
   y: number;
@@ -10,6 +16,40 @@ export type NodeType =
   | "reward"
   | "chaotic"
   | PassionDomain;
+
+export type LifeStage = "awakening" | "orienting" | "tentative" | "autonomous";
+
+export type PerceivedNodeKind = NodeType | "unknown_stimulus";
+
+export interface FamiliarityMap {
+  /** Earned familiarity [0..1] per world node ID */
+  nodes: Record<string, number>;
+  /** Earned familiarity [0..1] per spatial sector key ("col:row") */
+  sectors: Record<string, number>;
+}
+
+export interface PerceivedNode {
+  node: WorldNode;
+  /** Purely 'unknown_stimulus' until earned familiarity crosses recognition threshold */
+  perceivedKind: PerceivedNodeKind;
+  /** Earned familiarity [0..1] for this node */
+  familiarity: number;
+  /** Raw sensory intensity [0..1] derived from proximity and node intensity */
+  rawIntensity: number;
+  /** Distance from the entity to this node (px) */
+  distance: number;
+  /** Subjective label ("Unknown Stimulus" until recognized) */
+  perceivedLabel: string;
+}
+
+export interface InteroceptionState {
+  /** Internally sensed energy [0..100] */
+  energySensed: number;
+  /** Internally sensed stress [0..100] */
+  stressSensed: number;
+  /** Baseline internal pulse phase [0..1] */
+  baselinePulse: number;
+}
 
 export type UpbringingArchetype = "secure" | "chaotic" | "avoidant" | "strict";
 
@@ -92,6 +132,9 @@ export interface TuningParams {
 }
 
 export type MindAction =
+  | "sense_self"
+  | "scan_surroundings"
+  | "investigate_unknown"
   | "seek_recharge"
   | "rest"
   | "seek_reward"
@@ -167,6 +210,8 @@ export interface EmotionalMemory {
   decay: number;
   /** Optional short episodic context (node label or cause) */
   label?: string;
+  /** True once this high-intensity memory has been crystallized during Rest Consolidation */
+  consolidated?: boolean;
 }
 
 /** Alias preserved for canvas rendering compatibility */
@@ -194,7 +239,40 @@ export type CognitiveState =
   | "hesitating"
   | "impulse_override"
   | "self_deception"
-  | "in_flow";
+  | "in_flow"
+  | "consolidating";
+
+export interface ExpectedOutcome {
+  targetNodeId: string | null;
+  targetPeerId?: string | null;
+  targetLabel: string;
+  action: MindAction;
+  targetDomain?: PassionDomain | null;
+  /** Expected dopamine [0..100] upon target arrival/contact */
+  expectedDopamine: number;
+  /** Expected stress [0..100] upon target arrival/contact */
+  expectedStress: number;
+  /** Baseline dopamine at commitment */
+  baselineDopamine: number;
+  /** Baseline stress at commitment */
+  baselineStress: number;
+  /** Simulation timestamp (seconds) when target commitment was recorded */
+  committedAt: number;
+}
+
+export interface MoodPerceptionBias {
+  emotion: PrimaryEmotion;
+  /** Multiplier on perceived effort/friction on creative domains (>1 heavier, <1 smoother) */
+  domainFrictionScale: number;
+  /** Additive perceived risk bias on creative domains [-0.08..+0.16] */
+  domainRiskBias: number;
+  /** Multiplier on perceived comfort/rest & comforting-allure pull (>1 exaggerated) */
+  comfortPullScale: number;
+  /** Multiplier on escapist cheap-dopamine perception */
+  escapismBias: number;
+  /** Compact telemetry label describing the active perceptual filter */
+  label: string;
+}
 
 export interface ScheduledRegretSpike {
   id: string;
@@ -468,6 +546,18 @@ export interface ArbitrationResult {
   somaticWarmth: number;
   /** Concise lesson label when a learned heuristic actively bolstered rational control or foresight */
   appliedHeuristicLesson?: string | null;
+  /** Active mood-congruent perception filter derived from current emotion.primary */
+  moodPerceptionBias?: MoodPerceptionBias;
+  /** Max willpower ceiling [32..100] enforced by current allostaticLoad */
+  allostaticWillpowerCap?: number;
+  /** True when high predictive-coding surprise actively interrupted autopilot */
+  autopilotInterrupted?: boolean;
+  /** Live continuous intent readout from the entity's self-rewiring neural network */
+  neuralReadout?: NeuralIntentReadout;
+  /** Active developmental awakening stage during this arbitration */
+  lifeStage?: LifeStage;
+  /** Active softmax sampling temperature used for probabilistic action selection */
+  decisionTemperature?: number;
 }
 
 export type DecisionLogKind =
@@ -565,6 +655,30 @@ export interface Entity {
   velocity: Vec2;
   heading: number;
   radius: number;
+  /** Developmental awakening stage: awakening -> orienting -> tentative -> autonomous */
+  lifeStage: LifeStage;
+  /** Elapsed lifetime (seconds) since birth or reset */
+  lifeAge: number;
+  /** Elapsed seconds spent in the current developmental stage */
+  stageAge: number;
+  /** Per-entity randomized duration of the initial stationary awakening stage (3-5s) */
+  awakeningDuration: number;
+  /** Per-entity randomized duration of the stationary gaze-orienting stage (4-6s) */
+  orientingDuration: number;
+  /** Gaze rotation direction (+1 or -1) during orienting scan */
+  orientScanDir: number;
+  /** Gaze rotation angular speed (rad/s) during orienting scan */
+  orientScanSpeed: number;
+  /** True when briefly pausing during tentative exploration */
+  isTentativePaused: boolean;
+  /** Internal self-sensing (interoception) readings of energy, stress, and baseline pulse */
+  interoception: InteroceptionState;
+  /** Earned familiarity [0..1] per node ID and spatial sector */
+  familiarityMap: FamiliarityMap;
+  /** Average environmental familiarity [0..1] across nodes and spatial sectors */
+  averageFamiliarity: number;
+  /** Gradual agency unlock factor [0..1] scaling from stillness to full autonomy */
+  agencyLevel: number;
   upbringing: UpbringingArchetype;
   /** Upbringing baseline willpower reserve */
   baselineWillpower: number;
@@ -592,10 +706,30 @@ export interface Entity {
   selfAwareness: number;
   /** Affective momentum [-1..1]: negative after crashes/regret, positive after Flow/calm */
   emotionalInertia: number;
-  /** Explicit cognitive deliberation state ('rational' | 'hesitating' | 'impulse_override' | 'self_deception' | 'in_flow') */
+  /** Explicit cognitive deliberation state ('rational' | 'hesitating' | 'impulse_override' | 'self_deception' | 'in_flow' | 'consolidating') */
   cognitiveState: CognitiveState;
   /** Derived primary emotional state, intensity (0-100), and internal reason ready for future visual expressions */
   emotion: EmotionalAppraisal;
+  /** Predictive coding expectation recorded when committing to a target */
+  expectedOutcome: ExpectedOutcome | null;
+  /** Most recent / active prediction error magnitude [0..100] */
+  predictionError: number;
+  /** Signed surprise polarity [-1..1]: positive -> in_flow surprise, negative -> confused surprise */
+  surpriseValence: number;
+  /** Concise summary of the latest predictive coding surprise event */
+  surpriseSummary: string | null;
+  /** Remaining salience duration (seconds) of the latest surprise spike */
+  surpriseTimer: number;
+  /** Slow-accumulating physiological wear-and-tear [0..100] from masking stress with dopamine */
+  allostaticLoad: number;
+  /** True when high allostaticLoad triggered a sudden 'numb' burnout state until rest clears load */
+  allostaticBurnout: boolean;
+  /** True when resting calmly at a Recharge Node in offline memory consolidation / dreaming mode */
+  consolidating: boolean;
+  /** Progress [0..1] toward the next rest-consolidation memory crystallization pulse */
+  consolidationProgress: number;
+  /** Concise summary of the most recent rest consolidation / dreaming pass */
+  lastConsolidationSummary: string | null;
   /** Active psychological defense mechanism ('none' | 'denial' | 'hyperfixation' | 'withdrawal' | 'rebellion') */
   defenseMechanism: DefenseMechanismState;
   /** Short internal thought summarizing deliberation, self-deception, or focus */
@@ -608,6 +742,10 @@ export interface Entity {
   vicariousObservations: VicariousObservation[];
   /** Long-term Flow vs. Burnout neuroplasticity tracker governing baseline awareness & sensitivity drift */
   plasticity: NeuroplasticityHistory;
+  /** Self-rewiring 28-neuron continuous-activation neural network */
+  neuralNetwork: NeuralNetworkState;
+  /** Compact neural health, plasticity & dominant pathway telemetry for MindInspector */
+  neuralTelemetry: NeuralTelemetry;
   /** Per-peer relational memory & trust map keyed by peerId */
   relationships: Record<string, RelationshipMemory>;
   /** Micro-state when Rational & Impulse scores are close (within 12 points) */

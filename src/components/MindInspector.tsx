@@ -7,6 +7,8 @@ import {
   DOMAIN_SPECS,
   formatActionLabel,
   HIGH_CRASH_RISK_THRESHOLD,
+  HIGH_SURPRISE_THRESHOLD,
+  LIFE_STAGE_LABELS,
   PASSION_DOMAINS,
   SKILL_CORE_PASSION_THRESHOLD,
   SKILL_FLOW_THRESHOLD,
@@ -16,10 +18,16 @@ import {
 } from "@/engine/brain";
 import { EMOTION_LABELS } from "@/engine/emotion";
 import { METACOGNITIVE_AWARENESS_THRESHOLD } from "@/engine/learning";
-import { formatMemoryTriggerLabel } from "@/engine/memory";
+import {
+  FAMILIARITY_RECOGNITION_THRESHOLD,
+  FAMILIARITY_SECTOR_COLS,
+  FAMILIARITY_SECTOR_ROWS,
+  formatMemoryTriggerLabel,
+} from "@/engine/memory";
 import { summarizePeerTrust } from "@/engine/relationships";
 import type {
   DefenseMechanismType,
+  LifeStage,
   PassionDomain,
   PrimaryEmotion,
   SimulationState,
@@ -103,6 +111,13 @@ const DEFENSE_ACCENTS: Record<DefenseMechanismType, string> = {
   hyperfixation: "border-cyan-500/50 bg-cyan-500/12 text-cyan-200",
   withdrawal: "border-sky-500/50 bg-sky-500/12 text-sky-200",
   rebellion: "border-amber-500/55 bg-amber-500/15 text-amber-200",
+};
+
+const LIFE_STAGE_ACCENTS: Record<LifeStage, string> = {
+  awakening: "border-amber-400/55 bg-amber-500/14 text-amber-200",
+  orienting: "border-cyan-400/55 bg-cyan-500/14 text-cyan-200",
+  tentative: "border-violet-400/55 bg-violet-500/14 text-violet-200",
+  autonomous: "border-emerald-400/45 bg-emerald-500/12 text-emerald-200",
 };
 
 interface MiniMeterProps {
@@ -217,6 +232,11 @@ export function MindInspector({
     drives,
     arbitration,
     upbringing,
+    lifeStage,
+    isTentativePaused,
+    familiarityMap,
+    averageFamiliarity,
+    agencyLevel,
     skills,
     corePassion,
     inFlowState,
@@ -227,12 +247,22 @@ export function MindInspector({
     emotionalInertia,
     cognitiveState,
     emotion,
+    expectedOutcome,
+    predictionError,
+    surpriseValence,
+    surpriseSummary,
+    allostaticLoad,
+    allostaticBurnout,
+    consolidating,
+    consolidationProgress,
+    lastConsolidationSummary,
     defenseMechanism,
     activeThought,
     coreBeliefs,
     learnedHeuristics,
     vicariousObservations,
     plasticity,
+    neuralTelemetry,
     relationships,
     hesitation,
     emotionalMemory,
@@ -264,12 +294,23 @@ export function MindInspector({
     somaticSample,
     somaticUnease,
     somaticWarmth,
+    moodPerceptionBias,
+    allostaticWillpowerCap = 100,
+    autopilotInterrupted = false,
   } = arbitration;
 
   const negativeHotspotsCount = emotionalMemory.filter((h) => h.valence < 0).length;
   const positiveHotspotsCount = emotionalMemory.filter((h) => h.valence > 0).length;
   const topBelief = getTopCoreBelief(coreBeliefs);
   const peerTrustSummary = summarizePeerTrust(relationships);
+  const familiarityPct = Math.round(averageFamiliarity * 100);
+  const recognizedNodesCount = state.nodes.filter(
+    (n) => (familiarityMap.nodes[n.id] ?? 0) >= FAMILIARITY_RECOGNITION_THRESHOLD
+  ).length;
+  const exploredSectorsCount = Object.values(familiarityMap.sectors).filter(
+    (v) => v >= 0.08
+  ).length;
+  const totalSectorsCount = FAMILIARITY_SECTOR_COLS * FAMILIARITY_SECTOR_ROWS;
 
   const upbringingSpec = UPBRINGING_PROFILES[upbringing];
   const upbringingAccent = UPBRINGING_ACCENTS[upbringing];
@@ -301,44 +342,58 @@ export function MindInspector({
               className={`h-2 w-2 shrink-0 rounded-full ${
                 hesitation.active
                   ? "bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.9)]"
-                  : inFlowState
-                    ? "bg-teal-400 shadow-[0_0_8px_rgba(45,212,191,0.9)]"
-                    : isOverride
-                      ? patternTensionActive
-                        ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]"
-                        : "bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.85)]"
-                      : "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
+                  : consolidating
+                    ? "bg-indigo-400 shadow-[0_0_8px_rgba(129,140,248,0.9)]"
+                    : inFlowState
+                      ? "bg-teal-400 shadow-[0_0_8px_rgba(45,212,191,0.9)]"
+                      : isOverride
+                        ? patternTensionActive
+                          ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]"
+                          : "bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.85)]"
+                        : "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
               }`}
             />
             <span
               className={`truncate font-mono text-[11px] font-semibold tracking-wider ${
                 hesitation.active
                   ? "text-sky-300"
-                  : inFlowState
-                    ? "text-teal-300"
-                    : isOverride
-                      ? patternTensionActive
-                        ? "text-amber-300"
-                        : "text-fuchsia-300"
-                      : "text-emerald-300"
+                  : consolidating
+                    ? "text-indigo-300"
+                    : inFlowState
+                      ? "text-teal-300"
+                      : isOverride
+                        ? patternTensionActive
+                          ? "text-amber-300"
+                          : "text-fuchsia-300"
+                        : "text-emerald-300"
               }`}
             >
               {entity.name} ·{" "}
-              {hesitation.active
-                ? `HESITATING (±${Math.round(scoreGap)})`
-                : inFlowState && flowDomain
-                  ? `FLOW (${DOMAIN_SPECS[flowDomain].shortLabel.toUpperCase()})`
-                  : isOverride
-                    ? patternTensionActive
-                      ? "UPBRINGING OVERRIDE"
-                      : dissonanceActive
-                        ? "COGNITIVE DISSONANCE"
-                        : "IMPULSE OVERRIDE"
-                    : frustrated
-                      ? "FRUSTRATED PRACTICE"
-                      : patternTensionActive
-                        ? "RATIONAL RESISTING"
-                        : "RATIONAL CONTROL"}
+              {lifeStage === "awakening"
+                ? "AWAKENING · SELF-SENSING"
+                : lifeStage === "orienting"
+                  ? "ORIENTING · SCANNING"
+                  : lifeStage === "tentative" && isTentativePaused
+                    ? "TENTATIVE · PAUSING"
+                    : hesitation.active
+                      ? `HESITATING (±${Math.round(scoreGap)})`
+                      : consolidating
+                        ? `CONSOLIDATING (${Math.round(consolidationProgress * 100)}%)`
+                        : inFlowState && flowDomain
+                          ? `FLOW (${DOMAIN_SPECS[flowDomain].shortLabel.toUpperCase()})`
+                          : isOverride
+                            ? patternTensionActive
+                              ? "UPBRINGING OVERRIDE"
+                              : dissonanceActive
+                                ? "COGNITIVE DISSONANCE"
+                                : "IMPULSE OVERRIDE"
+                            : allostaticBurnout
+                              ? "ALLOSTATIC BURNOUT"
+                              : frustrated
+                                ? "FRUSTRATED PRACTICE"
+                                : patternTensionActive
+                                  ? "RATIONAL RESISTING"
+                                  : "RATIONAL CONTROL"}
             </span>
           </div>
 
@@ -386,6 +441,36 @@ export function MindInspector({
             {upbringingSpec.label}
           </button>
 
+          <span
+            title={`Developmental Stage: ${LIFE_STAGE_LABELS[lifeStage]} (Agency ${Math.round(
+              agencyLevel * 100
+            )}%)${
+              lifeStage === "awakening"
+                ? " — Stationary internal self-sensing (interoception)"
+                : lifeStage === "orienting"
+                  ? " — Stationary gaze rotation scanning distant unknown stimuli"
+                  : lifeStage === "tentative"
+                    ? " — Slow 0.35x exploration with frequent cautious pauses"
+                    : " — Agency scaling smoothly with earned environmental familiarity"
+            }`}
+            className={`rounded border px-1.5 py-0.5 font-semibold ${LIFE_STAGE_ACCENTS[lifeStage]}`}
+          >
+            {LIFE_STAGE_LABELS[lifeStage]}
+          </span>
+
+          <span
+            title={`Average Environmental Familiarity: ${familiarityPct}%\nRecognized nodes: ${recognizedNodesCount}/${state.nodes.length} · Explored sectors: ${exploredSectorsCount}/${totalSectorsCount}\nUnfamiliar nodes are perceived purely as unknown stimuli until observed or experienced.`}
+            className={`rounded border px-1.5 py-0.5 tabular-nums ${
+              familiarityPct >= 50
+                ? "border-teal-500/45 bg-teal-500/10 text-teal-200"
+                : familiarityPct >= 20
+                  ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
+                  : "border-zinc-700/80 bg-zinc-950/70 text-zinc-300"
+            }`}
+          >
+            Familiarity: <strong>{familiarityPct}%</strong>
+          </span>
+
           {corePassion && (
             <span
               className={`rounded border px-1.5 py-0.5 font-semibold ${DOMAIN_ACCENTS[corePassion].badge}`}
@@ -397,6 +482,49 @@ export function MindInspector({
           {inFlowState && flowDomain && (
             <span className="rounded border border-teal-500/45 bg-teal-500/15 px-1.5 py-0.5 text-teal-200">
               FLOW · Clean DA
+            </span>
+          )}
+
+          {consolidating && (
+            <span
+              title={
+                lastConsolidationSummary
+                  ? `Rest Consolidation / Dreaming (${Math.round(
+                      consolidationProgress * 100
+                    )}%) · Last: ${lastConsolidationSummary}`
+                  : `Rest Consolidation / Dreaming — clearing allostatic load, pruning faint traces & crystallizing vivid memories`
+              }
+              className="rounded border border-indigo-400/50 bg-indigo-500/15 px-1.5 py-0.5 text-indigo-200"
+            >
+              DREAM · {Math.round(consolidationProgress * 100)}%
+            </span>
+          )}
+
+          {allostaticBurnout && (
+            <span
+              title={`Allostatic overload (${Math.round(
+                allostaticLoad
+              )}%) — max willpower capped at ${allostaticWillpowerCap}% & forced 'numb' burnout until rest consolidation clears load`}
+              className="rounded border border-zinc-500/60 bg-zinc-700/40 px-1.5 py-0.5 text-zinc-200"
+            >
+              NUMB BURNOUT · CAP {allostaticWillpowerCap}%
+            </span>
+          )}
+
+          {predictionError >= HIGH_SURPRISE_THRESHOLD && (
+            <span
+              title={
+                surpriseSummary ??
+                `Predictive coding error ${Math.round(predictionError)}%`
+              }
+              className={`rounded border px-1.5 py-0.5 ${
+                surpriseValence > 0.2
+                  ? "border-teal-400/50 bg-teal-500/15 text-teal-200"
+                  : "border-amber-400/55 bg-amber-500/15 text-amber-200"
+              }`}
+            >
+              SURPRISE {Math.round(predictionError)}%
+              {autopilotInterrupted ? " · INT" : ""}
             </span>
           )}
 
@@ -441,6 +569,31 @@ export function MindInspector({
               RULES: <strong>{learnedHeuristics.length}</strong>
             </span>
           )}
+
+          <span
+            title={`Self-Rewiring Neural Network (28 neurons · ${neuralTelemetry.synapseCount} synapses)\nHealth: ${neuralTelemetry.neuralHealth}% · Status: ${neuralTelemetry.regenerationStatus}\nSprouted: +${neuralTelemetry.sproutedCount} · Pruned: -${neuralTelemetry.prunedCount} · Neurogenesis: ${neuralTelemetry.neurogenesisRate}%\nModulators: DA ${Math.round(
+              neuralTelemetry.modulators.dopamine * 100
+            )}% · Cort ${Math.round(
+              neuralTelemetry.modulators.cortisol * 100
+            )}% · 5-HT ${Math.round(neuralTelemetry.modulators.serotonin * 100)}%${
+              neuralTelemetry.dominantPathway
+                ? `\nDominant: ${neuralTelemetry.dominantPathway.label} (w ${neuralTelemetry.dominantPathway.weight.toFixed(
+                    2
+                  )})`
+                : ""
+            }`}
+            className={`rounded border px-1.5 py-0.5 ${
+              neuralTelemetry.regenerationStatus === "consolidating" ||
+              neuralTelemetry.regenerationStatus === "flow_genesis"
+                ? "border-emerald-400/50 bg-emerald-500/12 text-emerald-200"
+                : neuralTelemetry.regenerationStatus === "stressed"
+                  ? "border-amber-500/45 bg-amber-500/12 text-amber-200"
+                  : "border-zinc-700/80 bg-zinc-950/70 text-zinc-300"
+            }`}
+          >
+            NN: <strong>{neuralTelemetry.neuralHealth}%</strong> ·{" "}
+            {neuralTelemetry.synapseCount}s
+          </span>
 
           {vicariousObservations.length > 0 && (
             <span
@@ -532,6 +685,20 @@ export function MindInspector({
                 +{EMOTION_LABELS[emotion.secondary]}
               </span>
             )}
+            {moodPerceptionBias && (
+              <span
+                title={`Mood-Congruent Perception Filter (${EMOTION_LABELS[moodPerceptionBias.emotion]}): Domain friction ×${moodPerceptionBias.domainFrictionScale.toFixed(
+                  2
+                )}, risk ${
+                  moodPerceptionBias.domainRiskBias >= 0 ? "+" : ""
+                }${moodPerceptionBias.domainRiskBias.toFixed(
+                  2
+                )}, comfort pull ×${moodPerceptionBias.comfortPullScale.toFixed(2)}`}
+                className="shrink-0 rounded border border-zinc-700/70 bg-zinc-950/80 px-1 py-0.5 font-mono text-[8px] text-zinc-300"
+              >
+                Lens: {moodPerceptionBias.label}
+              </span>
+            )}
             <span className="min-w-0 truncate text-[10px] text-zinc-300">
               {emotion.reason}
             </span>
@@ -540,18 +707,22 @@ export function MindInspector({
             <span className="shrink-0 font-mono text-[8.5px] font-semibold uppercase tracking-wider text-zinc-500">
               {cognitiveState === "hesitating"
                 ? "Deliberating"
-                : cognitiveState === "self_deception"
-                  ? "Self-Deception"
-                  : "Thought"}
+                : cognitiveState === "consolidating"
+                  ? "Dreaming"
+                  : cognitiveState === "self_deception"
+                    ? "Self-Deception"
+                    : "Thought"}
               :
             </span>
             <span
               className={`truncate ${
                 cognitiveState === "self_deception"
                   ? "italic text-fuchsia-200"
-                  : cognitiveState === "hesitating"
-                    ? "text-sky-200"
-                    : "text-zinc-300"
+                  : cognitiveState === "consolidating"
+                    ? "text-indigo-200"
+                    : cognitiveState === "hesitating"
+                      ? "text-sky-200"
+                      : "text-zinc-300"
               }`}
               title={activeThought}
             >
@@ -714,8 +885,14 @@ export function MindInspector({
             label="Willpower"
             value={drives.willpower}
             barClass="bg-sky-400"
-            tag={`Eff ${Math.round(effectiveWillpower)}%`}
-            tagClass="text-sky-400"
+            tag={
+              allostaticWillpowerCap < 100
+                ? `Cap ${allostaticWillpowerCap}%`
+                : `Eff ${Math.round(effectiveWillpower)}%`
+            }
+            tagClass={
+              allostaticWillpowerCap < 70 ? "text-amber-300" : "text-sky-400"
+            }
           />
           <MiniMeter
             label="Boredom"
@@ -738,24 +915,103 @@ export function MindInspector({
             tag={selfAwareness >= 65 ? "Lucid" : selfAwareness < 35 ? "Foggy" : undefined}
             tagClass={selfAwareness >= 65 ? "text-teal-300" : "text-amber-300"}
           />
-          <div className="col-span-2">
-            <MiniMeter
-              label="Curiosity"
-              value={drives.curiosity}
-              barClass="bg-cyan-400"
-              tag={
-                drives.curiosity >= 60
-                  ? "Seeking Novelty"
-                  : drives.curiosity <= 25
-                    ? "Habituated"
-                    : "Active"
-              }
-              tagClass={
-                drives.curiosity >= 60 ? "text-cyan-300" : "text-zinc-500"
-              }
-            />
-          </div>
+          <MiniMeter
+            label="Curiosity"
+            value={drives.curiosity}
+            barClass="bg-cyan-400"
+            tag={
+              drives.curiosity >= 60
+                ? "Novelty"
+                : drives.curiosity <= 25
+                  ? "Habit"
+                  : undefined
+            }
+            tagClass={
+              drives.curiosity >= 60 ? "text-cyan-300" : "text-zinc-500"
+            }
+          />
+          <MiniMeter
+            label="Allostatic Load"
+            value={allostaticLoad}
+            barClass={
+              allostaticBurnout
+                ? "bg-zinc-400"
+                : allostaticLoad >= 55
+                  ? "bg-orange-400"
+                  : "bg-amber-400/80"
+            }
+            tag={
+              allostaticBurnout
+                ? "Numb"
+                : consolidating
+                  ? "Clearing"
+                  : allostaticLoad >= 50
+                    ? `Cap ${allostaticWillpowerCap}%`
+                    : undefined
+            }
+            tagClass={
+              allostaticBurnout
+                ? "text-zinc-300"
+                : consolidating
+                  ? "text-indigo-300"
+                  : "text-amber-300"
+            }
+          />
         </div>
+
+        {/* Compact Predictive Coding & Rest Consolidation Strip */}
+        {(expectedOutcome ||
+          predictionError >= 12 ||
+          consolidating ||
+          lastConsolidationSummary) && (
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-zinc-800/70 pt-1.5 font-mono text-[8.5px]">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="shrink-0 uppercase tracking-wider text-zinc-500">
+                Pred:
+              </span>
+              {expectedOutcome ? (
+                <span
+                  title={`Expected upon arrival at ${expectedOutcome.targetLabel}: Dopamine ${Math.round(
+                    expectedOutcome.expectedDopamine
+                  )}%, Stress ${Math.round(expectedOutcome.expectedStress)}%`}
+                  className="truncate text-zinc-300"
+                >
+                  {expectedOutcome.targetLabel} (DA{" "}
+                  {Math.round(expectedOutcome.expectedDopamine)} · S{" "}
+                  {Math.round(expectedOutcome.expectedStress)})
+                </span>
+              ) : (
+                <span className="text-zinc-500">idle</span>
+              )}
+              {predictionError >= 12 && (
+                <span
+                  title={surpriseSummary ?? undefined}
+                  className={`shrink-0 rounded border px-1 py-0.2 tabular-nums ${
+                    predictionError >= HIGH_SURPRISE_THRESHOLD
+                      ? surpriseValence > 0.2
+                        ? "border-teal-500/45 bg-teal-500/15 text-teal-200"
+                        : "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                      : "border-zinc-700 bg-zinc-950/70 text-zinc-400"
+                  }`}
+                >
+                  Err {Math.round(predictionError)}%
+                </span>
+              )}
+            </div>
+            {(consolidating || lastConsolidationSummary) && (
+              <span
+                title={lastConsolidationSummary ?? "Consolidating memories during quiet rest"}
+                className={`max-w-[48%] truncate ${
+                  consolidating ? "text-indigo-300" : "text-zinc-400"
+                }`}
+              >
+                {consolidating
+                  ? `Dreaming ${Math.round(consolidationProgress * 100)}%`
+                  : lastConsolidationSummary}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Emerging Passion / Domain Skill Bars */}
         <div className="mt-2 border-t border-zinc-800/80 pt-1.5">
@@ -1041,6 +1297,119 @@ export function MindInspector({
                   {activeRationalization}
                 </div>
               ) : null}
+
+              {/* Compact Neural Network Health & Synaptic Plasticity Diagnostics */}
+              <div className="shrink-0 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5">
+                <div className="flex items-center justify-between gap-1.5 font-mono text-[8.5px]">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="font-semibold uppercase tracking-wider text-emerald-300">
+                      Neural Net
+                    </span>
+                    <span
+                      title={`Neural Health ${neuralTelemetry.neuralHealth}% · Neuromodulators DA ${Math.round(
+                        neuralTelemetry.modulators.dopamine * 100
+                      )}% / Cort ${Math.round(
+                        neuralTelemetry.modulators.cortisol * 100
+                      )}% / 5-HT ${Math.round(
+                        neuralTelemetry.modulators.serotonin * 100
+                      )}%`}
+                      className="tabular-nums text-zinc-300"
+                    >
+                      {neuralTelemetry.neuralHealth}%
+                    </span>
+                    <span className="tabular-nums text-zinc-500">
+                      {neuralTelemetry.synapseCount} syn
+                    </span>
+                    <span
+                      title="Newly sprouted exploratory synapses vs. pruned weak/noisy synapses"
+                      className="tabular-nums"
+                    >
+                      <span className="text-emerald-300">
+                        +{neuralTelemetry.sproutedCount}
+                      </span>
+                      <span className="text-zinc-600">/</span>
+                      <span className="text-rose-300">
+                        -{neuralTelemetry.prunedCount}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {neuralTelemetry.neurogenesisRate > 0 && (
+                      <span
+                        title="Active neurogenesis & synaptic regeneration rate"
+                        className="tabular-nums text-teal-300"
+                      >
+                        Gen {neuralTelemetry.neurogenesisRate}%
+                      </span>
+                    )}
+                    <span
+                      className={`rounded border px-1 py-0.2 text-[8px] uppercase ${
+                        neuralTelemetry.regenerationStatus === "consolidating"
+                          ? "border-indigo-400/50 bg-indigo-500/15 text-indigo-200"
+                          : neuralTelemetry.regenerationStatus === "flow_genesis"
+                            ? "border-teal-400/50 bg-teal-500/15 text-teal-200"
+                            : neuralTelemetry.regenerationStatus === "stressed"
+                              ? "border-amber-500/45 bg-amber-500/12 text-amber-200"
+                              : "border-zinc-800 bg-zinc-900/80 text-zinc-400"
+                      }`}
+                    >
+                      {neuralTelemetry.regenerationStatus === "flow_genesis"
+                        ? "Flow Genesis"
+                        : neuralTelemetry.regenerationStatus === "consolidating"
+                          ? "Regenerating"
+                          : neuralTelemetry.regenerationStatus === "stressed"
+                            ? "Cortisol Strain"
+                            : "Stable"}
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[8.5px]">
+                  <div className="flex min-w-0 items-center gap-1">
+                    <span className="shrink-0 text-zinc-500">Dominant:</span>
+                    {neuralTelemetry.dominantPathway ? (
+                      <span
+                        title={`Dominant strengthened pathway (${neuralTelemetry.dominantPathway.kind}) · weight ${neuralTelemetry.dominantPathway.weight.toFixed(
+                          2
+                        )} · fires ${neuralTelemetry.dominantPathway.fireCount}`}
+                        className={`truncate rounded border px-1 py-0.2 ${
+                          neuralTelemetry.dominantPathway.kind === "inhibition" ||
+                          neuralTelemetry.dominantPathway.kind === "flow"
+                            ? "border-teal-500/40 bg-teal-500/10 text-teal-200"
+                            : neuralTelemetry.dominantPathway.kind === "trauma" ||
+                                neuralTelemetry.dominantPathway.kind === "habit"
+                              ? "border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-200"
+                              : "border-zinc-700 bg-zinc-900/70 text-zinc-300"
+                        }`}
+                      >
+                        {neuralTelemetry.dominantPathway.label} (
+                        {neuralTelemetry.dominantPathway.weight.toFixed(2)})
+                      </span>
+                    ) : (
+                      <span className="text-zinc-500">Balancing...</span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5 text-[8px] text-zinc-400">
+                    {neuralTelemetry.counterPathway && (
+                      <span
+                        title={`Contrasting pathway · weight ${neuralTelemetry.counterPathway.weight.toFixed(
+                          2
+                        )}`}
+                        className="truncate text-zinc-400"
+                      >
+                        vs {neuralTelemetry.counterPathway.label}
+                      </span>
+                    )}
+                    {neuralTelemetry.lastStructuralEvent && (
+                      <span
+                        title={`Latest structural rewiring: ${neuralTelemetry.lastStructuralEvent}`}
+                        className="max-w-[115px] truncate text-emerald-300/85"
+                      >
+                        · {neuralTelemetry.lastStructuralEvent}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
 
               {/* Compact Learned Rules & Observational Learning Strip */}
               <div className="shrink-0 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5">
@@ -1575,6 +1944,44 @@ export function MindInspector({
                 beliefs, skills, and neuroplasticity drift auto-save across
                 reloads (use <span className="text-amber-200">Wipe Memory</span>{" "}
                 in Tune to clear).
+              </p>
+              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
+                <strong className="text-sky-300">
+                  7. Predictive Coding, Mood Lens, Allostatic Load &amp; Dreaming:
+                </strong>{" "}
+                Committing to a target records expected dopamine &amp; stress;
+                large mismatches compute a{" "}
+                <span className="text-amber-200">prediction error</span> that
+                interrupts autopilot, spikes{" "}
+                <span className="text-sky-200">confused</span> or{" "}
+                <span className="text-teal-200">in_flow</span> appraisal, and
+                accelerates heuristic learning. Current emotion also filters node
+                perception (sad/anxious inflates creative friction &amp; comfort
+                pull; happy/in_flow lowers friction). Masking stress with
+                dopamine slowly builds{" "}
+                <span className="text-orange-300">allostatic load</span>,
+                capping max willpower and triggering sudden{" "}
+                <span className="text-zinc-300">numb</span> burnout until quiet
+                rest at a Recharge Node enters{" "}
+                <span className="text-indigo-300">consolidating</span> mode to
+                clear load, prune faint memories, and crystallize vivid events
+                into rules &amp; core beliefs.
+              </p>
+              <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5">
+                <strong className="text-emerald-300">
+                  8. Self-Rewiring Neural Network &amp; Regeneration:
+                </strong>{" "}
+                Each entity runs a continuous 28-neuron network (Sensory,
+                Limbic, Prefrontal, Intent) modulated by{" "}
+                <span className="text-fuchsia-300">dopamine</span>,{" "}
+                <span className="text-amber-300">cortisol</span>, and{" "}
+                <span className="text-teal-300">serotonin</span>. Hebbian
+                learning (&ldquo;fire together, wire together&rdquo;) scaled by
+                prediction error physically thickens repeated habit loops or
+                prefrontal inhibition pathways. During rest consolidation or
+                low-stress Flow, autonomous regeneration prunes weak/noisy
+                synapses (&lt;0.05), dampens trauma loops, and sprouts new
+                exploratory synapses into Creative Flow and executive control.
               </p>
             </div>
           )}

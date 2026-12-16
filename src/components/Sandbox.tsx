@@ -42,13 +42,17 @@ export function Sandbox() {
     speedRef.current = speed;
   }, [speed]);
 
-  // Client-only cross-session hydration from localStorage (avoids SSR hydration mismatch)
+  // Client-only cross-session hydration from localStorage (avoids SSR hydration mismatch).
+  // For fresh sessions without persisted memory, reseed via reset() so every birth is unique.
   useEffect(() => {
     const sim = simRef.current;
     if (!sim) return;
     const res = sim.hydrateFromPersistence();
     if (res.restored) {
       setMemoryRestored(true);
+      setSnapshot(sim.getSnapshot());
+    } else {
+      sim.reset();
       setSnapshot(sim.getSnapshot());
     }
 
